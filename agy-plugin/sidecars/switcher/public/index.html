@@ -12,89 +12,154 @@
 </head>
 <body>
   <div class="deck-shell">
+    <!-- L0: Top-level navigation + minimal icon toolbar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button id="stage-theme-btn" type="button" class="toggle" aria-pressed="false" aria-label="切换白天与夜里舞台">
-          <span class="toggle-track" aria-hidden="true"><span class="toggle-dot"></span></span>
-          <span class="swap"><span class="swap-a">白天</span><span class="swap-b">夜里</span></span>
-        </button>
-        <span id="ls-status-text" class="conn-text hidden"></span>
+        <div class="view-switch" role="tablist" aria-label="面板视图">
+          <button type="button" class="view-tab active" data-view="accounts" role="tab" aria-selected="true">账号</button>
+          <button type="button" class="view-tab" data-view="usage" role="tab" aria-selected="false">用量</button>
+        </div>
+        <span id="ls-status-text" class="conn-dot hidden" title="Antigravity 本地服务未连接" aria-label="本地服务离线"></span>
       </div>
       <nav class="topbar-nav" aria-label="面板操作">
-        <button id="refresh-btn" type="button" class="text-action">刷新</button>
-        <button id="toggle-reveal-btn" type="button" class="text-action" aria-pressed="false">邮箱</button>
-        <button id="open-settings-btn" type="button" class="text-action" aria-expanded="false">设置</button>
+        <button id="stage-theme-btn" type="button" class="icon-btn" aria-pressed="false" aria-label="切换白天与夜里舞台" title="切换白天 / 夜里舞台">
+          <svg class="ic ic-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2 12h2.2M19.8 12H22M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56"/></svg>
+          <svg class="ic ic-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.4 14.8A8.5 8.5 0 1 1 9.2 3.6a6.8 6.8 0 0 0 11.2 11.2Z"/></svg>
+        </button>
+        <button id="toggle-reveal-btn" type="button" class="icon-btn" aria-pressed="false" aria-label="显示或隐藏完整邮箱" title="显示完整邮箱">
+          <svg class="ic ic-eye" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></svg>
+          <svg class="ic ic-eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 10.6a2.8 2.8 0 0 0 3.8 3.8"/><path d="M9.4 5.7A10.7 10.7 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a18 18 0 0 1-3.1 3.9"/><path d="M6.3 6.8A17.7 17.7 0 0 0 2 12s3.8 6.5 10 6.5c1.5 0 2.9-.3 4.2-.9"/></svg>
+        </button>
+        <button id="refresh-btn" type="button" class="icon-btn" aria-label="立即刷新" title="每 30 秒自动刷新 · 点击立即同步">
+          <svg class="ic ic-refresh" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.35-5.65L20 8.7"/><path d="M20 4v4.7h-4.7"/></svg>
+        </button>
+        <button id="open-settings-btn" type="button" class="icon-btn" aria-expanded="false" aria-label="设置" title="切号与提醒设置">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        </button>
       </nav>
     </header>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <main class="deck-main">
-      <section id="unsaved-strip" class="unsaved-strip hidden" aria-label="保存当前账号">
-        <p id="unsaved-desc" class="unsaved-desc"></p>
-        <form id="capture-form" class="capture-form hidden" autocomplete="off">
-          <input
-            id="capture-label"
-            type="text"
-            maxlength="40"
-            placeholder="备注名（如 主号 / 20X）"
-            aria-label="账号备注名"
-            autocomplete="off"
+      <!-- View 1: Account Pool & Quota Dial -->
+      <div id="accounts-view" class="tab-panel">
+        <section id="unsaved-strip" class="unsaved-strip hidden" aria-label="保存当前账号">
+          <p id="unsaved-desc" class="unsaved-desc"></p>
+          <form id="capture-form" class="capture-form hidden" autocomplete="off">
+            <input
+              id="capture-label"
+              type="text"
+              maxlength="40"
+              placeholder="备注名（如 主号 / 20X）"
+              aria-label="账号备注名"
+              autocomplete="off"
+            >
+            <button id="capture-btn" type="submit" class="btn btn-primary btn-sm">保存</button>
+          </form>
+        </section>
+
+        <!-- L1: Focal Dial Stage -->
+        <section id="hero-section" class="stage-hero" aria-label="像素圆环配额舞台">
+          <div
+            id="ring-stage-host"
+            class="ring-stage-host"
+            role="button"
+            tabindex="0"
+            title="点击切换 Gemini / 3P 配额显示"
+            aria-label="配额像素圆环，点击切换 Gemini 或 3P 模型分组"
           >
-          <button id="capture-btn" type="submit" class="btn btn-primary btn-sm">保存</button>
-        </form>
-      </section>
-
-      <section id="hero-section" class="stage-hero" aria-label="像素圆环配额舞台">
-        <div
-          id="ring-stage-host"
-          class="ring-stage-host"
-          role="button"
-          tabindex="0"
-          title="点击切换 Gemini / 3P 配额显示"
-          aria-label="配额像素圆环，点击切换 Gemini 或 3P 模型分组"
-        >
-          <canvas id="ring-stage-canvas" class="ring-stage-canvas"></canvas>
-        </div>
-
-        <div class="stage-placard">
-          <div class="placard-title-row">
-            <h2 id="hero-name" class="hero-name">读取中</h2>
-            <span id="hero-tier" class="tier-text"></span>
-            <span id="hero-source" class="source-tag"></span>
+            <canvas id="ring-stage-canvas" class="ring-stage-canvas"></canvas>
           </div>
 
-          <p id="stage-reset-line" class="placard-reset-line" aria-live="polite">
-            <span id="stage-weekly-text" class="placard-weekly">--</span>
-            <span class="placard-sep" aria-hidden="true">·</span>
-            <span id="stage-5h-text" class="placard-5h">--</span>
-          </p>
-
-          <div class="placard-controls">
-            <div class="model-switch" role="tablist" aria-label="模型分组">
-              <button type="button" class="model-tab active" data-model="gemini" role="tab" aria-selected="true">Gemini</button>
-              <span class="model-slash" aria-hidden="true">/</span>
-              <button type="button" class="model-tab" data-model="3p" role="tab" aria-selected="false">3P</button>
+          <div class="stage-placard">
+            <div class="placard-title-row">
+              <h2 id="hero-name" class="hero-name">读取中</h2>
+              <span id="hero-tier" class="tier-text"></span>
+              <span id="hero-source" class="source-tag"></span>
             </div>
-            <div class="placard-actions">
-              <button id="smart-switch-btn" type="button" class="btn btn-hairline" disabled>按余量切换</button>
-              <button id="add-account-btn" type="button" class="text-action">添加</button>
+
+            <p id="stage-reset-line" class="placard-reset-line" aria-live="polite">
+              <span id="stage-weekly-text" class="placard-weekly">--</span>
+              <span class="placard-sep" aria-hidden="true">·</span>
+              <span id="stage-5h-text" class="placard-5h">--</span>
+            </p>
+
+            <div class="placard-controls">
+              <div class="model-switch" role="tablist" aria-label="模型分组">
+                <button type="button" class="model-tab active" data-model="gemini" role="tab" aria-selected="true">Gemini</button>
+                <button type="button" class="model-tab" data-model="3p" role="tab" aria-selected="false">3P</button>
+              </div>
+              <div class="placard-actions">
+                <button id="wakeup-pool-btn" type="button" class="action-pill" aria-label="一键唤醒" title="触发已重置账号开启新周期">
+                  <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.8 13.4h6.4L10.5 22l8.7-11.4h-6.4L13 2Z"/></svg>
+                  <span id="wakeup-label">唤醒</span>
+                  <span id="wakeup-badge" class="icon-badge hidden"></span>
+                </button>
+                <button id="smart-switch-btn" type="button" class="action-pill action-pill-accent" disabled aria-label="按余量切换最优账号" title="按余量切换最优备用号">
+                  <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 16V4m0 0-3 3m3-3 3 3"/><path d="M17 8v12m0 0-3-3m3 3 3-3"/></svg>
+                  <span id="smart-switch-label">换号</span>
+                </button>
+                <button id="add-account-btn" type="button" class="icon-pill" aria-label="添加新账号" title="添加新账号">
+                  <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section class="accounts-section" aria-label="全部账号">
-        <div class="table-head">
-          <span class="col-name">账号 <span id="accounts-count" class="count-num">0</span></span>
-          <button type="button" class="col-sort sort-tab active" data-sort="quota" aria-pressed="true">周余量</button>
-          <button type="button" class="col-sort sort-tab" data-sort="reset" aria-pressed="false">周重置</button>
+        <!-- L2: Single-Layer Account Pool -->
+        <section id="accounts-section" class="accounts-section" aria-label="全部账号">
+          <div class="table-head">
+            <span class="col-name">账号 <span id="accounts-count" class="count-num">0</span></span>
+            <button type="button" class="col-sort sort-tab active" data-sort="quota" aria-pressed="true">周余量</button>
+            <button type="button" class="col-sort sort-tab" data-sort="reset" aria-pressed="false">周重置</button>
+          </div>
+
+          <ul id="accounts-list" class="accounts-list"></ul>
+        </section>
+      </div>
+
+      <!-- View 2: Dedicated AGY Usage & Spend Analytics -->
+      <section id="usage-section" class="usage-section hidden" aria-label="Antigravity 用量与等效花费">
+        <div id="usage-kpis" class="usage-kpis"></div>
+
+        <div class="tonal-card">
+          <div class="card-toolbar">
+            <div class="seg-group" role="tablist" aria-label="时间范围">
+              <button type="button" class="seg-tab" data-range="today">今日</button>
+              <button type="button" class="seg-tab" data-range="7d">7天</button>
+              <button type="button" class="seg-tab active" data-range="30d">30天</button>
+              <button type="button" class="seg-tab" data-range="all">全部</button>
+            </div>
+            <div class="seg-group" role="tablist" aria-label="统计维度">
+              <button type="button" class="seg-tab active" data-metric="cost" title="等效 API 费用">$</button>
+              <button type="button" class="seg-tab" data-metric="tokens" title="Token 数量">Tok</button>
+            </div>
+          </div>
+          <div id="usage-chart-summary" class="chart-summary"></div>
+          <div id="usage-bar-chart" class="usage-bar-chart"></div>
         </div>
 
-        <ul id="accounts-list" class="accounts-list"></ul>
+        <div class="tonal-card">
+          <div class="card-head">
+            <span class="card-title">近 16 周活跃</span>
+            <span id="usage-heat-detail" class="card-sub">悬停方格看当日</span>
+          </div>
+          <div id="usage-heatmap" class="usage-heatmap"></div>
+        </div>
+
+        <div class="tonal-card">
+          <div class="card-head">
+            <span class="card-title">模型分布</span>
+            <span class="card-sub">按等效费用</span>
+          </div>
+          <div id="usage-models" class="usage-models"></div>
+        </div>
       </section>
     </main>
 
+    <!-- L3: Quiet Footer -->
     <footer class="deck-footer">
       <button id="quick-auto-switch" type="button" class="toggle" aria-pressed="false" title="额度触底时允许 Agent 自动切号">
         <span class="toggle-track" aria-hidden="true"><span class="toggle-dot"></span></span>
@@ -102,14 +167,17 @@
       </button>
       <div class="footer-meta">
         <span id="pool-summary" class="pool-summary"></span>
-        <span id="footer-version" class="footer-version"></span>
+        <span class="footer-dot" aria-hidden="true">·</span>
+        <span id="auto-refresh-meta" class="refresh-meta" title="每 30 秒自动同步最新额度">30s</span>
       </div>
     </footer>
 
     <aside id="settings-drawer" class="settings-drawer hidden" aria-label="切号与提醒设置">
       <div class="drawer-head">
         <h2 class="drawer-title">切号与提醒设置</h2>
-        <button id="close-settings-btn" type="button" class="text-action">关闭</button>
+        <button id="close-settings-btn" type="button" class="icon-btn" aria-label="关闭设置" title="关闭">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
 
       <div class="drawer-body">
@@ -199,6 +267,8 @@
           </div>
           <pre id="switch-logs" class="logs-box">暂无切号记录</pre>
         </div>
+
+        <p id="footer-version" class="drawer-version"></p>
       </div>
     </aside>
   </div>

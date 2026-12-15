@@ -126,9 +126,13 @@ function composeFrameBuffer(payload) {
   const fiveHourPct = typeof payload.fiveHourPct === 'number' ? clamp(payload.fiveHourPct, 0, 100) : null;
   const weeklyColor = pickRingColor(weeklyPct, threshold, Boolean(payload.weeklyEstimated));
   const fiveHourColor =
-    fiveHourPct !== null && fiveHourPct <= Math.max(15, threshold)
-      ? PALETTE.dangerRed
-      : PALETTE.innerSilver;
+    fiveHourPct === null
+      ? PALETTE.innerDim
+      : fiveHourPct <= Math.max(15, threshold)
+        ? PALETTE.dangerRed
+        : fiveHourPct <= 40
+          ? PALETTE.warnAmber
+          : PALETTE.innerSilver;
 
   const weeklySweep = weeklyPct === null ? 0 : (weeklyPct / 100) * Math.PI * 2;
   const fiveHourSweep = fiveHourPct === null ? 0 : (fiveHourPct / 100) * Math.PI * 2;

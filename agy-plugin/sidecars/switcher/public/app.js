@@ -2,15 +2,55 @@
   'use strict';
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const TICK_INTERVAL_MS = 30_000;
+  const AUTO_REFRESH_INTERVAL_MS = 30_000;
   const TOAST_DURATION_MS = 3800;
   const PREVIEW_RESET_DELAY_MS = 650;
   const STAGE_THEME_STORAGE_KEY = 'quota-deck-stage-theme';
+
+  const ICON_PATHS = {
+    switch: ['M7 16V4m0 0-3 3m3-3 3 3', 'M17 8v12m0 0-3-3m3 3 3-3'],
+    wakeup: ['M13 2 4.8 13.4h6.4L10.5 22l8.7-11.4h-6.4L13 2Z'],
+    rename: ['M12 20h9', 'M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z'],
+    remove: ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6'],
+  };
+
+  function createIconSvg(kind) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('class', 'ic');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const d of ICON_PATHS[kind] || []) {
+      const p = document.createElementNS(SVG_NS, 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function createRowIconButton({ kind, title, ariaLabel, extraClass = '', disabled = false, onClick }) {
+    const btn = makeEl('button', `row-icon-btn ${extraClass}`.trim());
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('aria-label', ariaLabel || title);
+    btn.disabled = disabled;
+    btn.appendChild(createIconSvg(kind));
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      onClick(ev);
+    });
+    return btn;
+  }
 
   const state = {
     revealEmails: false,
     sortBy: 'quota',
     modelView: 'gemini',
+    activeView: 'accounts',
+    usageRange: '30d',
+    usageMetric: 'cost',
+    localUsage: null,
+    localUsageLoading: false,
+    hoveredBarIdx: -1,
     previewAccountId: '',
     previewTimer: null,
     stageThemeOverride: '',
@@ -19,6 +59,7 @@
     data: null,
     loading: false,
     busyAction: false,
+    lastSyncAtMs: 0,
     toastTimer: null,
     renameTargetId: '',
     confirmHandler: null,
@@ -371,12 +412,15 @@
   function renderTopbar(data) {
     const connected = Boolean(data?.active?.lsConnected);
     const connEl = el('ls-status-text');
-    connEl.textContent = connected ? '' : '离线';
-    connEl.classList.toggle('hidden', connected);
+    if (connEl) {
+      connEl.classList.toggle('hidden', connected);
+    }
 
     const revealBtn = el('toggle-reveal-btn');
-    revealBtn.setAttribute('aria-pressed', String(state.revealEmails));
-    revealBtn.title = state.revealEmails ? '隐藏完整邮箱' : '显示完整邮箱';
+    if (revealBtn) {
+      revealBtn.setAttribute('aria-pressed', String(state.revealEmails));
+      revealBtn.title = state.revealEmails ? '隐藏完整邮箱' : '显示完整邮箱';
+    }
   }
 
   function renderUnsavedStrip(data) {
@@ -474,6 +518,17 @@
     fhEl.textContent = `5h ${fhPctTxt} · ${fhReset.text}`;
     fhEl.title = fhReset.exact ? `5h 重置时间：${fhReset.exact}` : '';
 
+    // Official sidecar_sdk UI hook: reflect active Weekly / 5h remaining right in AGY's side-pane tab title.
+    if (!isPreviewingOther && typeof window.sidecar?.ui?.setTabTitle === 'function') {
+      const wTitle = weeklyPct === null ? '--' : `${weeklyPct}%`;
+      const fTitle = fiveHPct === null ? '' : ` / 5h ${fiveHPct}%`;
+      try {
+        window.sidecar.ui.setTabTitle(`Quota Deck · ${wTitle}${fTitle}`);
+      } catch {
+        // Ignore if host rejects tab title update
+      }
+    }
+
     state.stage?.setData({
       id: focusAcc?.id || 'unregistered',
       modelView: state.modelView,
@@ -486,16 +541,60 @@
     });
 
     const pool = data?.poolSummary || {};
-    el('pool-summary').textContent = `${pool.healthyBackupCount ?? 0} 备用充裕`;
+    el('pool-summary').textContent = `${pool.healthyBackupCount ?? 0} 备用`;
 
     const quickAuto = el('quick-auto-switch');
     quickAuto.setAttribute('aria-pressed', String(Boolean(data?.settings?.autoSwitchEnabled)));
     quickAuto.disabled = state.busyAction;
 
     const smartBtn = el('smart-switch-btn');
+    const smartLbl = el('smart-switch-label');
     const hasBackup = accounts.some((a) => !a.isActive);
     smartBtn.disabled = !hasBackup || Boolean(data?.switching) || state.busyAction;
-    smartBtn.textContent = data?.switching ? '切换中…' : '按余量切换';
+    smartBtn.title = data?.switching ? '正在切换账号…' : '按余量自动切换最优备用号';
+    if (smartLbl) smartLbl.textContent = data?.switching ? '切换中' : '换号';
+
+    // Update one-click wakeup icon button + numeric reset badge
+    const wakeBtn = el('wakeup-pool-btn');
+    const wakeBadge = el('wakeup-badge');
+    if (wakeBtn) {
+      const resetAccounts = findResetAccounts(data, nowMs);
+      wakeBtn.disabled = !accounts.length || Boolean(data?.switching) || state.busyAction;
+      wakeBtn.classList.toggle('has-reset', resetAccounts.length > 0);
+      wakeBtn.title =
+        resetAccounts.length > 0
+          ? `一键唤醒 ${resetAccounts.length} 个已重置账号，开启新额度周期`
+          : '免重启唤醒当前账号，开启新周期';
+      if (wakeBadge) {
+        wakeBadge.textContent = resetAccounts.length > 0 ? String(resetAccounts.length) : '';
+        wakeBadge.classList.toggle('hidden', resetAccounts.length === 0);
+      }
+    }
+  }
+
+  function formatUsd(val) {
+    const n = Number(val) || 0;
+    if (n >= 1000) return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    return `$${n.toFixed(2)}`;
+  }
+
+  function formatCompactTokens(val) {
+    const n = Number(val) || 0;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    return String(Math.round(n));
+  }
+
+  function findResetAccounts(data, nowMs) {
+    const accounts = data?.accounts || [];
+    return accounts.filter((acc) => {
+      const entry = data?.usageById?.[acc.id];
+      const groups = projectLiveBuckets(entry, nowMs);
+      const grp = findGroupForModelView(groups, 'gemini');
+      const { weekly } = extractWindowBuckets(grp);
+      return Boolean(weekly?.estimatedReset || entry?.estimatedAnyReset);
+    });
   }
 
   function syncPreviewRowClasses() {
@@ -575,10 +674,14 @@
     right.appendChild(resetWrap);
 
     const actions = makeEl('div', 'row-actions');
+    const busy = Boolean(state.data?.switching) || state.busyAction;
+    const accName = acc.label || acc.maskedEmail;
+
     if (!acc.isActive) {
-      const switchBtn = makeEl('button', 'text-action row-action-primary', '切换');
+      const switchBtn = makeEl('button', 'row-switch-pill', '切换');
       switchBtn.type = 'button';
-      switchBtn.disabled = Boolean(state.data?.switching) || state.busyAction;
+      switchBtn.title = `切换到 ${accName}`;
+      switchBtn.disabled = busy;
       switchBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         promptSwitchAccount(acc);
@@ -586,24 +689,32 @@
       actions.appendChild(switchBtn);
     }
 
-    const renameBtn = makeEl('button', 'text-action', '改名');
-    renameBtn.type = 'button';
-    renameBtn.setAttribute('aria-label', `重命名 ${acc.label || acc.maskedEmail}`);
-    renameBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openRenameDialog(acc);
-    });
-    actions.appendChild(renameBtn);
+    actions.appendChild(
+      createRowIconButton({
+        kind: 'wakeup',
+        title: acc.isActive ? '免重启唤醒当前账号，立即开启新周期' : `唤醒 ${accName} 开启新周期后自动切回`,
+        disabled: busy,
+        onClick: () => promptWakeupAccounts([acc]),
+      })
+    );
+
+    actions.appendChild(
+      createRowIconButton({
+        kind: 'rename',
+        title: `重命名 ${accName}`,
+        onClick: () => openRenameDialog(acc),
+      })
+    );
 
     if (!acc.isActive) {
-      const delBtn = makeEl('button', 'text-action is-danger', '移除');
-      delBtn.type = 'button';
-      delBtn.setAttribute('aria-label', `移除 ${acc.label || acc.maskedEmail}`);
-      delBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        promptRemoveAccount(acc);
-      });
-      actions.appendChild(delBtn);
+      actions.appendChild(
+        createRowIconButton({
+          kind: 'remove',
+          title: `移除 ${accName}`,
+          extraClass: 'is-danger',
+          onClick: () => promptRemoveAccount(acc),
+        })
+      );
     }
 
     right.appendChild(actions);
@@ -680,29 +791,361 @@
     renderUnsavedStrip(state.data);
     renderHeroStage(state.data, nowMs);
     renderAccountsList(state.data, nowMs);
+    renderUsageSection();
     renderSettings(state.data);
     el('footer-version').textContent = state.data.pluginVersion ? `v${state.data.pluginVersion}` : '';
   }
 
-  async function loadDashboard({ forceRefresh = false } = {}) {
+  function setActiveView(viewName) {
+    state.activeView = viewName === 'usage' ? 'usage' : 'accounts';
+    for (const tab of document.querySelectorAll('.view-tab')) {
+      const active = tab.dataset.view === state.activeView;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', String(active));
+    }
+    el('accounts-view')?.classList.toggle('hidden', state.activeView !== 'accounts');
+    el('usage-section')?.classList.toggle('hidden', state.activeView !== 'usage');
+    if (state.activeView === 'usage' && !state.localUsage && !state.localUsageLoading) {
+      void loadLocalUsage();
+    } else if (state.activeView === 'usage') {
+      renderUsageSection();
+    }
+  }
+
+  async function loadLocalUsage() {
+    if (state.localUsageLoading) return;
+    state.localUsageLoading = true;
+    try {
+      const res = await apiPost('/api/local-usage', {});
+      if (res?.usage) {
+        state.localUsage = res.usage;
+        renderUsageSection();
+        if (state.data) renderHeroStage(state.data, Date.now());
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      state.localUsageLoading = false;
+    }
+  }
+
+  function renderUsageSection() {
+    const kpiBox = el('usage-kpis');
+    if (!kpiBox) return;
+    const u = state.localUsage;
+    if (!u) {
+      kpiBox.replaceChildren(makeEl('div', 'empty-state', '正在读取本地 Antigravity 历史记录…'));
+      return;
+    }
+
+    const peak = u.allTime?.peakDay;
+    const kpis = [
+      { val: formatUsd(u.today?.costUsd), lbl: '今日等效', sub: `${formatCompactTokens(u.today?.totalTokens)} · ${u.today?.requestCount || 0}次` },
+      { val: formatUsd(u.allTime?.costUsd), lbl: '累计等效', sub: u.allTime?.rangeLabel || '--' },
+      {
+        val: formatCompactTokens(u.allTime?.totalTokens),
+        lbl: `累计 ${u.allTime?.activeDays || 0} 天`,
+        sub: peak ? `峰值 ${formatUsd(peak.costUsd)}` : '--',
+      },
+    ];
+    kpiBox.replaceChildren(
+      ...kpis.map((k) => {
+        const cell = makeEl('div', 'kpi-cell');
+        cell.appendChild(makeEl('span', 'kpi-val', k.val));
+        cell.appendChild(makeEl('span', 'kpi-lbl', k.lbl));
+        cell.appendChild(makeEl('span', 'kpi-sub', k.sub));
+        return cell;
+      })
+    );
+
+    renderUsageBarChart(u);
+    renderUsageHeatmap(u);
+    renderUsageModels(u);
+  }
+
+  function renderUsageBarChart(u) {
+    const sumEl = el('usage-chart-summary');
+    const host = el('usage-bar-chart');
+    if (!sumEl || !host) return;
+
+    let series = [];
+    if (state.usageRange === 'today') {
+      series = (u.todayHourly || []).map((h) => ({
+        label: h.hour % 4 === 0 ? h.label : '',
+        title: `今日 ${h.label}:00`,
+        cost: h.costUsd || 0,
+        tokens: h.totalTokens || 0,
+      }));
+    } else if (state.usageRange === '7d') {
+      series = (u.daily7 || []).map((d) => ({
+        label: d.label,
+        title: d.dayKey,
+        cost: d.costUsd || 0,
+        tokens: d.totalTokens || 0,
+      }));
+    } else if (state.usageRange === 'all') {
+      series = (u.monthly || []).map((m) => ({
+        label: m.label,
+        title: m.monthKey,
+        cost: m.costUsd || 0,
+        tokens: m.totalTokens || 0,
+      }));
+    } else {
+      const list = u.daily30 || [];
+      series = list.map((d, idx) => ({
+        label: idx === 0 || idx === 9 || idx === 19 || idx === list.length - 1 ? d.label : '',
+        title: d.dayKey,
+        cost: d.costUsd || 0,
+        tokens: d.totalTokens || 0,
+      }));
+    }
+
+    const totalCost = series.reduce((acc, s) => acc + s.cost, 0);
+    const totalTokens = series.reduce((acc, s) => acc + s.tokens, 0);
+    const vals = series.map((s) => (state.usageMetric === 'cost' ? s.cost : s.tokens));
+    const maxVal = Math.max(0.001, ...vals);
+
+    const setSummary = (item) => {
+      if (item) {
+        sumEl.replaceChildren(
+          makeEl('span', 'chart-sum-main', state.usageMetric === 'cost' ? formatUsd(item.cost) : formatCompactTokens(item.tokens)),
+          makeEl('span', 'chart-sum-meta', `${item.title} · ${state.usageMetric === 'cost' ? formatCompactTokens(item.tokens) : formatUsd(item.cost)}`)
+        );
+      } else {
+        sumEl.replaceChildren(
+          makeEl('span', 'chart-sum-main', state.usageMetric === 'cost' ? formatUsd(totalCost) : formatCompactTokens(totalTokens)),
+          makeEl('span', 'chart-sum-meta', state.usageMetric === 'cost' ? `${formatCompactTokens(totalTokens)} tokens` : `等效 ${formatUsd(totalCost)}`)
+        );
+      }
+    };
+    setSummary(null);
+
+    const W = 320;
+    const H = 102;
+    const chartH = 78;
+    const n = Math.max(1, series.length);
+    const slotW = W / n;
+    const barW = Math.max(4, Math.min(20, slotW * 0.56));
+    const rx = Math.min(4, barW / 2);
+
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('class', 'usage-bar-svg');
+    const barEls = [];
+
+    series.forEach((item, idx) => {
+      const cx = idx * slotW + slotW / 2;
+      const v = state.usageMetric === 'cost' ? item.cost : item.tokens;
+
+      const track = document.createElementNS(SVG_NS, 'rect');
+      track.setAttribute('x', (cx - barW / 2).toFixed(1));
+      track.setAttribute('y', String(chartH - 3));
+      track.setAttribute('width', barW.toFixed(1));
+      track.setAttribute('height', '3');
+      track.setAttribute('rx', '1.5');
+      track.setAttribute('class', 'bar-track');
+      svg.appendChild(track);
+
+      if (v > 0) {
+        const bh = Math.max(5, (v / maxVal) * (chartH - 4));
+        const rect = document.createElementNS(SVG_NS, 'rect');
+        rect.setAttribute('x', (cx - barW / 2).toFixed(1));
+        rect.setAttribute('y', (chartH - bh).toFixed(1));
+        rect.setAttribute('width', barW.toFixed(1));
+        rect.setAttribute('height', bh.toFixed(1));
+        rect.setAttribute('rx', rx.toFixed(1));
+        rect.setAttribute('class', 'bar-fill');
+        svg.appendChild(rect);
+        barEls.push({ idx, rect });
+      }
+
+      if (item.label) {
+        const txt = document.createElementNS(SVG_NS, 'text');
+        txt.setAttribute('x', cx.toFixed(1));
+        txt.setAttribute('y', String(H - 4));
+        txt.setAttribute('class', `bar-label${item.label === '今天' ? ' is-today' : ''}`);
+        txt.textContent = item.label;
+        svg.appendChild(txt);
+      }
+
+      const hit = document.createElementNS(SVG_NS, 'rect');
+      hit.setAttribute('x', (idx * slotW).toFixed(1));
+      hit.setAttribute('y', '0');
+      hit.setAttribute('width', slotW.toFixed(1));
+      hit.setAttribute('height', String(H));
+      hit.setAttribute('class', 'bar-hit');
+      hit.addEventListener('pointerenter', () => {
+        setSummary(item);
+        for (const b of barEls) {
+          b.rect.setAttribute('opacity', b.idx === idx ? '1' : '0.32');
+        }
+      });
+      svg.appendChild(hit);
+    });
+
+    svg.addEventListener('pointerleave', () => {
+      setSummary(null);
+      for (const b of barEls) {
+        b.rect.setAttribute('opacity', '1');
+      }
+    });
+
+    host.replaceChildren(svg);
+  }
+
+  function renderUsageHeatmap(u) {
+    const host = el('usage-heatmap');
+    const detailEl = el('usage-heat-detail');
+    if (!host || !detailEl) return;
+    const days = u.heatmap || [];
+    if (!days.length) {
+      host.replaceChildren(makeEl('div', 'empty-state', '暂无活跃记录'));
+      return;
+    }
+
+    const weeks = Math.ceil(days.length / 7);
+    const maxCost = Math.max(1, ...days.map((d) => d.costUsd || 0));
+    const activeCount = days.filter((d) => (d.costUsd || 0) > 0 || (d.totalTokens || 0) > 0).length;
+    const defaultHint = `${activeCount} / ${days.length} 天活跃`;
+    detailEl.textContent = defaultHint;
+    detailEl.classList.remove('is-highlight');
+
+    const cell = 15;
+    const gap = 3.5;
+    const W = weeks * (cell + gap) - gap;
+    const H = 7 * (cell + gap) - gap;
+
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W.toFixed(1)} ${H.toFixed(1)}`);
+    svg.setAttribute('class', 'usage-heatmap-svg');
+
+    days.forEach((d, i) => {
+      const col = Math.floor(i / 7);
+      const row = i % 7;
+      const ratio = (d.costUsd || 0) / maxCost;
+      let lvl = 'heat-l0';
+      if ((d.costUsd || 0) > 0.001 || (d.totalTokens || 0) > 0) {
+        if (ratio < 0.12) lvl = 'heat-l1';
+        else if (ratio < 0.35) lvl = 'heat-l2';
+        else if (ratio < 0.65) lvl = 'heat-l3';
+        else lvl = 'heat-l4';
+      }
+      const rect = document.createElementNS(SVG_NS, 'rect');
+      rect.setAttribute('x', (col * (cell + gap)).toFixed(1));
+      rect.setAttribute('y', (row * (cell + gap)).toFixed(1));
+      rect.setAttribute('width', String(cell));
+      rect.setAttribute('height', String(cell));
+      rect.setAttribute('rx', '3.5');
+      rect.setAttribute('class', `heat-cell ${lvl}`);
+      rect.addEventListener('pointerenter', () => {
+        detailEl.textContent = `${d.dayKey} · ${formatUsd(d.costUsd)} · ${formatCompactTokens(d.totalTokens)}`;
+        detailEl.classList.add('is-highlight');
+      });
+      svg.appendChild(rect);
+    });
+
+    svg.addEventListener('pointerleave', () => {
+      detailEl.textContent = defaultHint;
+      detailEl.classList.remove('is-highlight');
+    });
+
+    host.replaceChildren(svg);
+  }
+
+  function renderUsageModels(u) {
+    const host = el('usage-models');
+    if (!host) return;
+    const models = (u.topModels || []).slice(0, 7);
+    if (!models.length) {
+      host.replaceChildren(makeEl('div', 'empty-state', '暂无模型调用明细'));
+      return;
+    }
+    const maxCost = Math.max(0.01, ...models.map((m) => m.costUsd || 0));
+
+    host.replaceChildren(
+      ...models.map((m) => {
+        const row = makeEl('div', 'model-row');
+        const top = makeEl('div', 'model-row-top');
+        top.appendChild(makeEl('span', 'model-name', m.model));
+        const meta = makeEl('span', 'model-meta');
+        meta.appendChild(makeEl('span', 'model-tok', formatCompactTokens(m.totalTokens)));
+        meta.appendChild(makeEl('span', 'model-usd', formatUsd(m.costUsd)));
+        top.appendChild(meta);
+        row.appendChild(top);
+
+        const pct = Math.max(3, Math.min(100, ((m.costUsd || 0) / maxCost) * 100));
+        const svg = document.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('viewBox', '0 0 100 5');
+        svg.setAttribute('preserveAspectRatio', 'none');
+        svg.setAttribute('class', 'model-bar-svg');
+        const trk = document.createElementNS(SVG_NS, 'rect');
+        trk.setAttribute('x', '0');
+        trk.setAttribute('y', '0');
+        trk.setAttribute('width', '100');
+        trk.setAttribute('height', '5');
+        trk.setAttribute('rx', '2.5');
+        trk.setAttribute('class', 'bar-track');
+        const fill = document.createElementNS(SVG_NS, 'rect');
+        fill.setAttribute('x', '0');
+        fill.setAttribute('y', '0');
+        fill.setAttribute('width', pct.toFixed(1));
+        fill.setAttribute('height', '5');
+        fill.setAttribute('rx', '2.5');
+        fill.setAttribute('class', 'bar-fill');
+        svg.append(trk, fill);
+        row.appendChild(svg);
+        return row;
+      })
+    );
+  }
+
+  function updateRefreshStamp() {
+    const stamp = el('auto-refresh-meta');
+    if (!stamp) return;
+    if (!state.lastSyncAtMs) {
+      stamp.textContent = '30s';
+      return;
+    }
+    const d = new Date(state.lastSyncAtMs);
+    stamp.textContent = `${pad2(d.getHours())}:${pad2(d.getMinutes())} · 30s`;
+  }
+
+  async function loadDashboard({ forceRefresh = false, silent = false } = {}) {
     if (state.loading) return;
     state.loading = true;
     const refreshBtn = el('refresh-btn');
-    refreshBtn.textContent = '同步中';
-    refreshBtn.disabled = true;
+    if (refreshBtn) {
+      refreshBtn.classList.add('is-spinning');
+      if (!silent) refreshBtn.disabled = true;
+    }
     try {
       state.data = await apiPost('/api/dashboard', {
         revealEmails: state.revealEmails,
         forceRefresh,
       });
+      state.lastSyncAtMs = Date.now();
+      updateRefreshStamp();
       renderAll();
+      if (state.activeView === 'usage') {
+        void loadLocalUsage();
+      }
     } catch (err) {
-      showToast(err.message || '加载看板失败', { isError: true });
+      if (!silent) {
+        showToast(err.message || '加载看板失败', { isError: true });
+      }
     } finally {
       state.loading = false;
-      refreshBtn.textContent = '刷新';
-      refreshBtn.disabled = false;
+      if (refreshBtn) {
+        refreshBtn.classList.remove('is-spinning');
+        refreshBtn.disabled = false;
+      }
     }
+  }
+
+  function hasBlockingOverlayOpen() {
+    if (el('confirm-dialog')?.open || el('rename-dialog')?.open) return true;
+    if (!el('settings-drawer')?.classList.contains('hidden')) return true;
+    return false;
   }
 
   function openConfirm({ title, message, detail = '', okText = '确认', danger = false, onConfirm }) {
@@ -758,6 +1201,72 @@
       okText: '确认切换',
       onConfirm: () => executeSwitch('/api/accounts/switch', { id: acc.id, force: false }, `强制切换到 ${name}`),
     });
+  }
+
+  function promptWakeupAccounts(targets) {
+    if (!targets || !targets.length) {
+      showToast('目前没有可唤醒的账号', { isError: true });
+      return;
+    }
+    const onlyActive = targets.length === 1 && targets[0].isActive;
+    const names = targets.map((a) => a.label || a.maskedEmail).join('、');
+    if (onlyActive) {
+      openConfirm({
+        title: `免重启唤醒 ${names}`,
+        message: '将通过官方 agy CLI 发送极简 1-token 探针请求，免重启窗口直接启动新的 5h / 周额度周期，并同步最新重置倒计时。',
+        okText: '立即唤醒',
+        onConfirm: async () => {
+          if (state.busyAction) return;
+          state.busyAction = true;
+          renderAll();
+          showToast(`正在唤醒 ${names}…`);
+          try {
+            const res = await apiPost('/api/accounts/wakeup', {
+              ids: [targets[0].id],
+              revealEmails: state.revealEmails,
+            });
+            if (res?.accounts) state.data = res;
+            showToast(res?.message || `已唤醒 ${names}`);
+            await loadDashboard({ forceRefresh: true });
+          } catch (err) {
+            showToast(err.message || '唤醒失败', { isError: true });
+          } finally {
+            state.busyAction = false;
+            renderAll();
+          }
+        },
+      });
+      return;
+    }
+
+    openConfirm({
+      title: `一键唤醒 ${targets.length} 个账号`,
+      message: '将依次切入以下已重置账号，通过官方 agy CLI 发送极简探针开启新的 5h / 周额度循环周期，并在全部完成后自动切回你当前的原账号。',
+      detail: names,
+      okText: '开始唤醒队列',
+      onConfirm: () =>
+        executeSwitch(
+          '/api/accounts/wakeup',
+          { ids: targets.map((a) => a.id), force: false, revealEmails: state.revealEmails },
+          '强制执行唤醒队列'
+        ),
+    });
+  }
+
+  function handleWakeupPool() {
+    if (state.busyAction || !state.data) return;
+    const nowMs = Date.now();
+    const resets = findResetAccounts(state.data, nowMs);
+    if (resets.length > 0) {
+      promptWakeupAccounts(resets);
+      return;
+    }
+    const active = (state.data.accounts || []).find((a) => a.isActive);
+    if (active) {
+      promptWakeupAccounts([active]);
+    } else {
+      showToast('暂无可唤醒的已保存账号', { isError: true });
+    }
   }
 
   async function handleSmartSwitch() {
@@ -893,6 +1402,33 @@
       void updateSettings({ autoSwitchEnabled: next });
     });
 
+    el('wakeup-pool-btn')?.addEventListener('click', () => handleWakeupPool());
+    el('stage-spend-btn')?.addEventListener('click', () => setActiveView('usage'));
+
+    for (const tab of document.querySelectorAll('.view-tab')) {
+      tab.addEventListener('click', () => setActiveView(tab.dataset.view || 'accounts'));
+    }
+
+    for (const tab of document.querySelectorAll('[data-range]')) {
+      tab.addEventListener('click', () => {
+        state.usageRange = tab.dataset.range || '30d';
+        for (const t of document.querySelectorAll('[data-range]')) {
+          t.classList.toggle('active', t === tab);
+        }
+        renderUsageSection();
+      });
+    }
+
+    for (const tab of document.querySelectorAll('[data-metric]')) {
+      tab.addEventListener('click', () => {
+        state.usageMetric = tab.dataset.metric || 'cost';
+        for (const t of document.querySelectorAll('[data-metric]')) {
+          t.classList.toggle('active', t === tab);
+        }
+        renderUsageSection();
+      });
+    }
+
     el('accounts-list').addEventListener('pointerleave', schedulePreviewReset);
 
     el('capture-form').addEventListener('submit', async (ev) => {
@@ -1000,9 +1536,22 @@
       applyStageTheme();
     });
 
+    // Auto-refresh live quota every 30s when panel is visible & idle
     setInterval(() => {
-      if (state.data) renderAll();
-    }, TICK_INTERVAL_MS);
+      if (document.hidden || state.busyAction || state.loading || hasBlockingOverlayOpen()) {
+        if (state.data) renderAll();
+        return;
+      }
+      void loadDashboard({ forceRefresh: true, silent: true });
+    }, AUTO_REFRESH_INTERVAL_MS);
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !state.busyAction && !state.loading) {
+        if (Date.now() - state.lastSyncAtMs >= 15_000) {
+          void loadDashboard({ forceRefresh: true, silent: true });
+        }
+      }
+    });
   }
 
   document.addEventListener('DOMContentLoaded', () => {

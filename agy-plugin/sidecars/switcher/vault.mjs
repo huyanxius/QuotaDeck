@@ -1115,6 +1115,125 @@ export function prepareSwitchJob(
   };
 }
 
+export function prepareWakeupJob(
+  paths,
+  {
+    accountIds = [],
+    returnAccountId = '',
+    fallbackEmail = '',
+    env = process.env,
+    tokenStoreOpts = {},
+    keyStoreOpts = {},
+    context = null,
+    syncOnboarding = false,
+  } = {}
+) {
+  const cleanIds = Array.isArray(accountIds)
+    ? [...new Set(accountIds.filter((id) => typeof id === 'string' && UUID_RE.test(id)))]
+    : [];
+  if (cleanIds.length === 0) {
+    throw new Error('INVALID_ACCOUNT_ID');
+  }
+
+  ensureSecureDir(paths.dataDir);
+  ensureSecureDir(paths.jobsDir);
+  const key = getOrCreateKey(paths, env, keyStoreOpts);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const vault = loadVault(paths, env, keyStoreOpts);
+
+  // Back up current active credential before cycling accounts.
+  const activeRaw = readActiveTokenForSave(paths, env, tokenStoreOpts);
+  let activeEmail = normalizeEmail(fallbackEmail);
+  if (activeRaw.present && !activeRaw.oversize && activeRaw.raw) {
+    const backupEnv = encryptPayload({ v: 1, backedUpAt: nowIso, rawText: activeRaw.raw }, key);
+    atomicWriteFile(paths.backupPath, JSON.stringify(backupEnv, null, 2) + '\n', 0o600);
+    try {
+      const parsed = parseAndValidateTokenRaw(activeRaw.raw, { fallbackEmail });
+      if (parsed.email) {
+        activeEmail = parsed.email;
+        const existing = vault.accounts.find((a) => a.email === parsed.email);
+        if (existing) {
+          existing.tokenRaw = parsed.rawJson;
+          existing.updatedAt = nowIso;
+        }
+      }
+    } catch {
+      // Keep backup intact even if active raw parsing fails.
+    }
+  }
+
+  const steps = [];
+  for (const id of cleanIds) {
+    const acc = vault.accounts.find((a) => a.id === id);
+    if (!acc) continue;
+    const validated = parseAndValidateTokenRaw(acc.tokenRaw, { fallbackEmail: acc.email });
+    steps.push({
+      accountId: acc.id,
+      targetEmail: acc.email,
+      label: acc.label || maskEmail(acc.email),
+      tierName: acc.tierName || '',
+      tokenRaw: validated.rawJson,
+    });
+  }
+  if (steps.length === 0) {
+    throw new Error('ACCOUNT_NOT_FOUND');
+  }
+
+  let returnAccount = null;
+  const retTarget =
+    (returnAccountId && UUID_RE.test(returnAccountId)
+      ? vault.accounts.find((a) => a.id === returnAccountId)
+      : null) || (activeEmail ? vault.accounts.find((a) => a.email === activeEmail) : null);
+  if (retTarget) {
+    try {
+      const validatedRet = parseAndValidateTokenRaw(retTarget.tokenRaw, { fallbackEmail: retTarget.email });
+      returnAccount = {
+        accountId: retTarget.id,
+        targetEmail: retTarget.email,
+        label: retTarget.label || maskEmail(retTarget.email),
+        tokenRaw: validatedRet.rawJson,
+      };
+    } catch {
+      returnAccount = null;
+    }
+  }
+
+  saveVault(paths, vault, env, keyStoreOpts);
+
+  let cleanContext = null;
+  if (context && typeof context === 'object' && !Array.isArray(context)) {
+    cleanContext = {};
+    for (const k of ['appData', 'localAppData', 'relaunchExe', 'appStoragePath', 'geminiDir']) {
+      if (typeof context[k] === 'string' && context[k].trim()) {
+        cleanContext[k] = context[k].trim();
+      }
+    }
+    if (Object.keys(cleanContext).length === 0) cleanContext = null;
+  }
+
+  const jobId = randomUUID();
+  const jobPath = assertInsideDir(paths.jobsDir, join(paths.jobsDir, `job-${jobId}.enc.json`));
+  const jobPayload = {
+    v: 1,
+    mode: 'wakeup-queue',
+    createdAt: nowIso,
+    steps,
+    ...(returnAccount ? { returnAccount } : {}),
+    syncOnboarding: Boolean(syncOnboarding),
+    ...(cleanContext ? { context: cleanContext } : {}),
+  };
+  const jobEnvelope = encryptPayload(jobPayload, key);
+  atomicWriteFile(jobPath, JSON.stringify(jobEnvelope) + '\n', 0o600);
+
+  return {
+    jobPath,
+    stepsCount: steps.length,
+    stepLabels: steps.map((s) => s.label),
+    returnMaskedEmail: returnAccount ? maskEmail(returnAccount.targetEmail) : '',
+  };
+}
+
 export function appendSwitchLog(paths, message, detail = '') {
   ensureSecureDir(paths.dataDir);
   const safeMsg = [message, detail].filter(Boolean).join(' ').replace(/[\r\n]+/g, ' ').slice(0, 500);

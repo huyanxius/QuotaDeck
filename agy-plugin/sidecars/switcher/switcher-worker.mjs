@@ -32,6 +32,8 @@ import {
   snapshotDaemonHubPids,
 } from './quota-guard.mjs';
 import { readActiveTokenRaw, removeActiveTokenRaw, writeActiveTokenRaw } from './token-store.mjs';
+import { normalizeQuotaSummary, upsertQuotaSnapshot } from './quota-snapshots.mjs';
+import { pingActiveAccountWithAgy } from './wakeup.mjs';
 import {
   acquireSwitchLock,
   appendSwitchLog,
@@ -1089,7 +1091,10 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
     }
   }
 
-  if (!job || (job.mode !== 'switch' && job.mode !== 'new-login' && job.mode !== 'restart')) {
+  if (
+    !job ||
+    (job.mode !== 'switch' && job.mode !== 'new-login' && job.mode !== 'restart' && job.mode !== 'wakeup-queue')
+  ) {
     throw new Error('INVALID_JOB_PAYLOAD');
   }
 
@@ -1130,6 +1135,12 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
   const dryRun = effectiveEnv.SWITCHER_DRY_RUN === '1';
   const runtime = detectRuntime(effectiveEnv);
   const sleepFn = workerDeps.delayFn || delay;
+
+  if (job.mode === 'wakeup-queue') {
+    await runWakeupQueueJob(paths, job, effectiveEnv, runtime, workerDeps, lockToken, dryRun, sleepFn);
+    return;
+  }
+
   const delayMs =
     typeof job.delayMs === 'number' && Number.isSafeInteger(job.delayMs) && job.delayMs > 0
       ? Math.min(15_000, job.delayMs)
@@ -1215,6 +1226,160 @@ async function runSwitchJob(paths, jobArg, env, keyStoreOpts, workerDeps, lockTo
   } catch (err) {
     logBestEffort(paths, `ERROR mode=${job.mode} code=${err?.message || 'UNKNOWN'}`);
     throw err;
+  }
+}
+
+async function waitForTargetHub(paths, targetEmail, effectiveEnv, { previousHubPids, previousHubKeys, rpcFn, sleepFn }) {
+  const expected = normalizeEmail(targetEmail);
+  const deadline = Date.now() + 32_000;
+  while (Date.now() < deadline) {
+    const hub = discoverLiveHub(effectiveEnv, {
+      appDataDir: paths.appDataDir,
+      excludePids: previousHubPids,
+      excludeKeys: previousHubKeys,
+    });
+    if (hub?.address && hub?.csrfToken) {
+      const rpcEnv = {
+        ...effectiveEnv,
+        ANTIGRAVITY_LS_ADDRESS: hub.address,
+        ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken,
+      };
+      const status = await rpcFn(rpcEnv, 'GetUserStatus', { timeoutMs: 2500 }).catch(() => null);
+      const email = normalizeEmail(status?.userStatus?.email);
+      if (email && (!expected || email === expected)) {
+        const tierName = typeof status?.userStatus?.userTier?.name === 'string' ? status.userStatus.userTier.name : '';
+        return { ok: true, rpcEnv, tierName };
+      }
+    }
+    await sleepFn(1200);
+  }
+  return { ok: false, rpcEnv: null, tierName: '' };
+}
+
+async function runWakeupQueueJob(paths, job, effectiveEnv, runtime, workerDeps, lockToken, dryRun, sleepFn) {
+  const steps = Array.isArray(job.steps) ? job.steps : [];
+  const stopFn = workerDeps.stopFn || stopAntigravityAndWait;
+  const relaunchFn = workerDeps.relaunchFn || relaunchAntigravity;
+  const rpcFn = workerDeps.rpcFn || callLsRpc;
+  const pingFn = workerDeps.pingFn || pingActiveAccountWithAgy;
+
+  appendSwitchLog(paths, `START mode=wakeup-queue count=${steps.length} runtime=${runtime}${dryRun ? ' DRY_RUN' : ''}`);
+  let lastAppliedEmail = '';
+
+  try {
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i];
+      const parsed = parseAndValidateTokenRaw(step.tokenRaw, { fallbackEmail: step.targetEmail || '' });
+      const masked = maskEmail(step.targetEmail || '') || '-';
+      assertSwitchLock(paths, lockToken);
+
+      if (dryRun) {
+        applyJobCredentials(
+          paths,
+          { mode: 'switch', targetEmail: step.targetEmail, syncOnboarding: job.syncOnboarding },
+          parsed.rawJson,
+          masked,
+          effectiveEnv,
+          runtime,
+          true
+        );
+        lastAppliedEmail = normalizeEmail(step.targetEmail);
+        appendSwitchLog(paths, `WAKEUP_STEP ${i + 1}/${steps.length} target=${masked} DRY_RUN`);
+        continue;
+      }
+
+      const prevPids = snapshotDaemonHubPids(effectiveEnv, { appDataDir: paths.appDataDir });
+      const prevKeys = snapshotDaemonHubKeys(effectiveEnv, { appDataDir: paths.appDataDir });
+      const stopInfo = (await stopFn(paths, effectiveEnv, runtime)) || {};
+      assertSwitchLock(paths, lockToken);
+
+      applyJobCredentials(
+        paths,
+        { mode: 'switch', targetEmail: step.targetEmail, syncOnboarding: job.syncOnboarding },
+        parsed.rawJson,
+        masked,
+        effectiveEnv,
+        runtime,
+        false
+      );
+      lastAppliedEmail = normalizeEmail(step.targetEmail);
+
+      await sleepFn(1500);
+      relaunchFn(effectiveEnv, runtime, stopInfo);
+
+      const ready = await waitForTargetHub(paths, step.targetEmail, effectiveEnv, {
+        previousHubPids: prevPids,
+        previousHubKeys: prevKeys,
+        rpcFn,
+        sleepFn,
+      });
+
+      const pingRes = await pingFn({ env: effectiveEnv, timeoutMs: 45_000 });
+      let snapshotSaved = false;
+      if (ready.ok && ready.rpcEnv) {
+        await sleepFn(1200);
+        const rawQuota = await rpcFn(ready.rpcEnv, 'RetrieveUserQuotaSummary', {
+          timeoutMs: 4000,
+          body: { forceRefresh: true },
+        }).catch(() => null);
+        const summary = normalizeQuotaSummary(rawQuota);
+        if (summary?.groups?.length && step.accountId) {
+          try {
+            upsertQuotaSnapshot(paths, {
+              accountId: step.accountId,
+              tierName: ready.tierName || step.tierName || '',
+              summary,
+              syncSource: 'wakeup',
+            });
+            snapshotSaved = true;
+          } catch {
+            // Best-effort snapshot persistence
+          }
+        }
+      }
+      appendSwitchLog(
+        paths,
+        `WAKEUP_STEP ${i + 1}/${steps.length} target=${masked} hub=${ready.ok ? 1 : 0} ping=${pingRes.ok ? 'ok' : pingRes.code || 'err'} snap=${snapshotSaved ? 1 : 0}`
+      );
+    }
+  } finally {
+    const ret = job.returnAccount;
+    const retEmail = normalizeEmail(ret?.targetEmail || '');
+    if (ret?.tokenRaw && retEmail && retEmail !== lastAppliedEmail) {
+      try {
+        const parsedRet = parseAndValidateTokenRaw(ret.tokenRaw, { fallbackEmail: retEmail });
+        const maskedRet = maskEmail(retEmail) || '-';
+        if (dryRun) {
+          applyJobCredentials(
+            paths,
+            { mode: 'switch', targetEmail: retEmail, syncOnboarding: job.syncOnboarding },
+            parsedRet.rawJson,
+            maskedRet,
+            effectiveEnv,
+            runtime,
+            true
+          );
+          appendSwitchLog(paths, `WAKEUP_RETURN target=${maskedRet} DRY_RUN`);
+        } else {
+          const stopInfo = (await stopFn(paths, effectiveEnv, runtime)) || {};
+          applyJobCredentials(
+            paths,
+            { mode: 'switch', targetEmail: retEmail, syncOnboarding: job.syncOnboarding },
+            parsedRet.rawJson,
+            maskedRet,
+            effectiveEnv,
+            runtime,
+            false
+          );
+          await sleepFn(1500);
+          relaunchFn(effectiveEnv, runtime, stopInfo);
+          appendSwitchLog(paths, `WAKEUP_RETURN target=${maskedRet}`);
+        }
+      } catch (err) {
+        logBestEffort(paths, `WAKEUP_RETURN_ERROR code=${err?.message || 'UNKNOWN'}`);
+      }
+    }
+    appendSwitchLog(paths, `DONE mode=wakeup-queue${dryRun ? ' DRY_RUN' : ''}`);
   }
 }
 

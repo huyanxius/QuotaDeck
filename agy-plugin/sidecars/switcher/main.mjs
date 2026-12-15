@@ -31,6 +31,7 @@ import {
   maskEmail,
   normalizeEmail,
   prepareSwitchJob,
+  prepareWakeupJob,
   readActiveToken,
   readRecentLogs,
   releaseSwitchLock,
@@ -47,6 +48,8 @@ import {
   buildUsageByIdRecord,
   exportSanitizedTelemetry,
 } from './telemetry.mjs';
+import { collectLocalAgyUsage } from './local-usage.mjs';
+import { pingActiveAccountWithAgy } from './wakeup.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, 'public');
@@ -484,11 +487,22 @@ export async function createApp(options = {}) {
       lsConnected: Boolean(state.active.lsConnected),
       activeAccountId,
     });
+    let localUsageSummary = null;
+    try {
+      const lu = collectLocalAgyUsage();
+      localUsageSummary = {
+        today: lu.today,
+        allTime: lu.allTime,
+      };
+    } catch {
+      localUsageSummary = null;
+    }
     return {
       ...state,
       activeUsage: activeAccount ? null : activeUsage,
       usageById,
       poolSummary,
+      localUsageSummary,
     };
   }
 
@@ -837,6 +851,173 @@ export async function createApp(options = {}) {
   app.api('/api/accounts/switch', (data) => triggerSwitch('switch', data?.id, data?.force), 'POST');
   app.api('/api/accounts/new-login', (data) => triggerSwitch('new-login', '', data?.force), 'POST');
   app.api('/api/app/restart', (data) => triggerSwitch('restart', '', data?.force), 'POST');
+
+  app.api(
+    '/api/local-usage',
+    async () => {
+      const blocked = requireSecurityGate(readLimit);
+      if (blocked) return blocked;
+      try {
+        const usage = collectLocalAgyUsage();
+        return jsonResponse({ ok: true, usage });
+      } catch (err) {
+        const mapped = mapError(err);
+        return jsonResponse({ error: mapped.error }, mapped.status);
+      }
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/accounts/wakeup',
+    async (data) => {
+      const blocked = requireSecurityGate(writeLimit);
+      if (blocked) return blocked;
+      const force = data?.force === true || data?.force === 'true';
+      let lockToken;
+      let dispatched = false;
+      try {
+        const lsUser = await getUserStatus();
+        const activeToken = readActiveToken(paths, env, tokenStoreOpts);
+        const effectiveEmail = normalizeEmail((lsUser?.lsConnected ? lsUser.email : '') || activeToken.email);
+        const accounts = listPublicAccounts(paths, effectiveEmail, { activeTierName: lsUser?.tierName || '', env });
+        const activeAccount = accounts.find((a) => a.isActive) || null;
+
+        let targetIds = Array.isArray(data?.ids)
+          ? data.ids.filter((id) => typeof id === 'string' && id.trim())
+          : [];
+        if (targetIds.length === 0 && typeof data?.id === 'string' && data.id.trim()) {
+          targetIds = [data.id.trim()];
+        }
+        if (targetIds.length === 0) {
+          // Auto-select every saved account whose weekly window is projected reset.
+          const usageMap = quotaService.buildProjectedUsageMap(accounts, { activeAccountId: activeAccount?.id || '' });
+          const usageById = buildUsageByIdRecord(accounts, usageMap);
+          targetIds = accounts
+            .filter((acc) => {
+              const u = usageById[acc.id];
+              const gWeekly = (u?.usage?.groups || []).flatMap((g) => g.buckets || []).find((b) => String(b.window || '').includes('week'));
+              return Boolean(u?.estimatedAnyReset || gWeekly?.estimatedReset);
+            })
+            .map((a) => a.id);
+        }
+
+        if (targetIds.length === 0) {
+          return jsonResponse({
+            ok: false,
+            code: 'NO_RESET_ACCOUNTS',
+            message: '目前没有处于「已重置」待唤醒状态的账号。',
+          });
+        }
+
+        // Fast path: waking up ONLY the currently signed-in account needs ZERO IDE restart!
+        if (activeAccount && targetIds.length === 1 && targetIds[0] === activeAccount.id) {
+          const pingRes = await (options.pingFn || pingActiveAccountWithAgy)({ env, timeoutMs: 45_000 });
+          if (!pingRes.ok) {
+            return jsonResponse({
+              ok: false,
+              code: pingRes.code || 'WAKEUP_PING_FAILED',
+              error: pingRes.code === 'AGY_CLI_NOT_FOUND'
+                ? '未找到本机 agy 命令行工具（~/.local/bin/agy），请先在 Antigravity 中安装 CLI。'
+                : '唤醒请求未能完成，请确认网络畅通后重试。',
+            }, 500);
+          }
+          quotaService.invalidateCache();
+          if (lsUser?.lsConnected) {
+            await quotaService.fetchActiveQuota({
+              accountId: activeAccount.id,
+              tierName: activeAccount.tierName || lsUser.tierName || '',
+              forceRefresh: true,
+              syncSource: 'wakeup',
+            }).catch(() => null);
+          }
+          appendSwitchLog(paths, `WAKEUP_INPLACE target=${activeAccount.maskedEmail} ms=${pingRes.elapsedMs}`);
+          const dash = await buildDashboardPayload({ revealEmails: Boolean(data?.revealEmails), forceRefresh: true });
+          return jsonResponse({
+            ...dash,
+            ok: true,
+            inPlace: true,
+            wokenCount: 1,
+            message: `已免重启唤醒 ${activeAccount.label || activeAccount.maskedEmail}，新额度周期已开始计时`,
+          });
+        }
+
+        // Multi-account or inactive account wakeup queue via detached switcher-worker (auto-returns to origin account).
+        const lock = acquireSwitchLock(paths, { owner: 'sidecar', ttlMs: SWITCH_JOB_LOCK_TTL_MS });
+        if (!lock.ok) {
+          return jsonResponse({ code: 'SWITCH_IN_PROGRESS', error: '当前正在执行切号或唤醒任务，请稍候。' }, 409);
+        }
+        lockToken = lock.token;
+
+        if (!force) {
+          const activeWork = await checkActiveWork();
+          if (activeWork?.busy) {
+            return jsonResponse({
+              ok: false,
+              code: 'ACTIVE_WORK_RUNNING',
+              error: '检测到当前有对话正在运行，已暂停批量唤醒；如需继续请点击强制执行。',
+              activeWork,
+            }, 409);
+          }
+        }
+
+        // If active account is also in targetIds, wake it up immediately before cycling inactive ones!
+        const inactiveIds = targetIds.filter((id) => id !== activeAccount?.id);
+        let preWokenActive = false;
+        if (activeAccount && targetIds.includes(activeAccount.id)) {
+          const pre = await (options.pingFn || pingActiveAccountWithAgy)({ env, timeoutMs: 45_000 });
+          if (pre.ok) {
+            preWokenActive = true;
+            await quotaService.fetchActiveQuota({
+              accountId: activeAccount.id,
+              tierName: activeAccount.tierName || lsUser?.tierName || '',
+              forceRefresh: true,
+              syncSource: 'wakeup',
+            }).catch(() => null);
+          }
+        }
+
+        const settings = toEffectiveSettings(loadGuardSettings(paths));
+        const winDirs = resolveWindowsDirs(env);
+        const jobContext = {
+          ...(winDirs.appData ? { appData: winDirs.appData } : {}),
+          ...(winDirs.localAppData ? { localAppData: winDirs.localAppData } : {}),
+          ...(env.ANTIGRAVITY_SWITCHER_RELAUNCH_EXE ? { relaunchExe: String(env.ANTIGRAVITY_SWITCHER_RELAUNCH_EXE).trim() } : {}),
+          ...(env.ANTIGRAVITY_APP_STORAGE_PATH ? { appStoragePath: String(env.ANTIGRAVITY_APP_STORAGE_PATH).trim() } : {}),
+          ...(env.ANTIGRAVITY_GEMINI_DIR ? { geminiDir: String(env.ANTIGRAVITY_GEMINI_DIR).trim() } : {}),
+        };
+
+        const job = prepareWakeupJob(paths, {
+          accountIds: inactiveIds,
+          returnAccountId: activeAccount?.id || '',
+          fallbackEmail: effectiveEmail,
+          env,
+          tokenStoreOpts,
+          context: jobContext,
+          syncOnboarding: Boolean(settings.skipOnboardingPrompt),
+        });
+        await spawnWorker(job.jobPath, paths.dataDir, { ...env, SWITCHER_SWITCH_LOCK_TOKEN: lockToken });
+        dispatched = true;
+        stateIdentity = null;
+        quotaService.invalidateCache();
+
+        return jsonResponse({
+          ok: true,
+          switching: true,
+          wakeupQueue: true,
+          stepsCount: job.stepsCount + (preWokenActive ? 1 : 0),
+          stepLabels: job.stepLabels,
+          message: `已启动唤醒队列（${job.stepLabels.join('、')}），将依次触发新周期并自动切回原账号…`,
+        });
+      } catch (err) {
+        const mapped = mapError(err);
+        return jsonResponse({ error: mapped.error }, mapped.status);
+      } finally {
+        if (!dispatched && lockToken) releaseSwitchLock(paths, lockToken);
+      }
+    },
+    'POST'
+  );
 
   app.api(
     '/api/update/check',
