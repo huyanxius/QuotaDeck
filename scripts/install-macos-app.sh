@@ -52,6 +52,7 @@ cat > "$LAUNCH_AGENT_PLIST" <<'PLIST'
 PLIST
 
 launchctl bootout "gui/$UID_NUM/dev.ianliu.quotadeck" 2>/dev/null || true
+sleep 0.8
 launchctl bootstrap "gui/$UID_NUM" "$LAUNCH_AGENT_PLIST"
 
 echo "Installed and launched $APP_DST via LaunchAgent"
