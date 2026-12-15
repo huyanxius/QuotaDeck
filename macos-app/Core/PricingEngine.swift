@@ -35,18 +35,29 @@ public enum PricingEngine {
     public static func rates(for modelName: String) -> ModelRates {
         let m = modelName.lowercased()
 
-        // Claude family: 5m cache write = 1.25x, 1h cache write = 2.0x, >200k context triggers 2x input / 1.5x output.
+        // Claude family: 5m cache write = 1.25x, 1h cache write = 2.0x.
         if m.contains("claude") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") {
             if m.contains("opus") {
+                let isLegacyOpus = m.contains("opus-3") || m.contains("3-opus") || m.contains("opus-4-0") || m.contains("opus-4-1") || m.contains("opus-4.0") || m.contains("opus-4.1")
+                if isLegacyOpus {
+                    return ModelRates(
+                        inputPerMillion: 15.0,
+                        outputPerMillion: 75.0,
+                        cacheReadPerMillion: 1.5,
+                        cacheWrite5mPerMillion: 18.75,
+                        cacheWrite1hPerMillion: 30.0,
+                        longContextThreshold: 200_000,
+                        longContextInputMultiplier: 2.0,
+                        longContextOutputMultiplier: 1.5
+                    )
+                }
+                // Opus 4.5 / 4.6 / 4.8 / 5 / 5.5 standard rate ($5/$25, 1M context included)
                 return ModelRates(
-                    inputPerMillion: 15.0,
-                    outputPerMillion: 75.0,
-                    cacheReadPerMillion: 1.5,
-                    cacheWrite5mPerMillion: 18.75,
-                    cacheWrite1hPerMillion: 30.0,
-                    longContextThreshold: 200_000,
-                    longContextInputMultiplier: 2.0,
-                    longContextOutputMultiplier: 1.5
+                    inputPerMillion: 5.0,
+                    outputPerMillion: 25.0,
+                    cacheReadPerMillion: 0.5,
+                    cacheWrite5mPerMillion: 6.25,
+                    cacheWrite1hPerMillion: 10.0
                 )
             }
             if m.contains("haiku") {
@@ -84,15 +95,23 @@ public enum PricingEngine {
                     cacheWrite1hPerMillion: 0.4
                 )
             }
+            // High-tier Astra / Pro models ($5 / $25, cached read $0.50)
+            if m.contains("astra") || m.contains("-pro") {
+                return ModelRates(
+                    inputPerMillion: 5.0,
+                    outputPerMillion: 25.0,
+                    cacheReadPerMillion: 0.5,
+                    cacheWrite5mPerMillion: 5.0,
+                    cacheWrite1hPerMillion: 5.0
+                )
+            }
+            // Standard Codex / Sol / GPT-5/6 tier ($1.25 / $10, cached read $0.125)
             return ModelRates(
-                inputPerMillion: 2.5,
-                outputPerMillion: 15.0,
-                cacheReadPerMillion: 0.25,
-                cacheWrite5mPerMillion: 2.5,
-                cacheWrite1hPerMillion: 2.5,
-                longContextThreshold: 272_000,
-                longContextInputMultiplier: 2.0,
-                longContextOutputMultiplier: 1.5
+                inputPerMillion: 1.25,
+                outputPerMillion: 10.0,
+                cacheReadPerMillion: 0.125,
+                cacheWrite5mPerMillion: 1.25,
+                cacheWrite1hPerMillion: 1.25
             )
         }
 

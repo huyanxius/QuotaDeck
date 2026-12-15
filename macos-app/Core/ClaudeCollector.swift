@@ -15,25 +15,31 @@ public final class ClaudeCollector: @unchecked Sendable {
 
     private let claudeDirURL: URL
     private let liveMirrorURL: URL
-    private let lock = NSLock()
-    private var fileCache: [String: CachedProjectFile] = [:]
+    private let fileCache: HistoryFileCache
 
     public init(
         homeURL: URL = FileManager.default.homeDirectoryForCurrentUser,
-        liveMirrorURL: URL? = nil
+        liveMirrorURL: URL? = nil,
+        fileCache: HistoryFileCache = .shared
     ) {
         self.claudeDirURL = homeURL.appendingPathComponent(".claude", isDirectory: true)
         self.liveMirrorURL = liveMirrorURL
             ?? homeURL.appendingPathComponent(".local/share/quota-deck/claude-live.json")
+        self.fileCache = fileCache
     }
 
     public func collect(now: Date = Date()) -> ProviderSnapshot {
-        collectWithDaily(now: now).snapshot
+        collectWithUsage(now: now, days: 7).snapshot
     }
 
     public func collectWithDaily(now: Date = Date()) -> (snapshot: ProviderSnapshot, dailyByKey: [String: DailyUsageStats]) {
-        let dailyByKey = scanRecentProjectsUsage(days: 7, now: now)
-        let todayUsage = dailyByKey[Self.dayKey(for: now)] ?? .empty
+        let res = collectWithUsage(now: now, days: 7)
+        return (res.snapshot, res.usage.byDay)
+    }
+
+    public func collectWithUsage(now: Date = Date(), days: Int = 365) -> (snapshot: ProviderSnapshot, usage: ProviderUsageAggregate) {
+        let usage = scanProjectsUsage(days: days, now: now)
+        let todayUsage = usage.byDay[Self.dayKey(for: now)] ?? .empty
         if let live = readLiveMirror(now: now) {
             let ordered = live.windows.sorted { a, b in
                 if a.isWeeklyWindow != b.isWeeklyWindow { return a.isWeeklyWindow }
@@ -51,7 +57,7 @@ public final class ClaudeCollector: @unchecked Sendable {
                     todayUsage: todayUsage,
                     note: ""
                 ),
-                dailyByKey
+                usage
             )
         }
 
@@ -67,7 +73,7 @@ public final class ClaudeCollector: @unchecked Sendable {
                 todayUsage: todayUsage,
                 note: "在 Claude Code 发一条消息后自动同步 5h / 7天官方余量"
             ),
-            dailyByKey
+            usage
         )
     }
 
@@ -120,20 +126,26 @@ public final class ClaudeCollector: @unchecked Sendable {
     }
 
     public func scanRecentProjectsUsage(days: Int = 7, now: Date = Date()) -> [String: DailyUsageStats] {
+        scanProjectsUsage(days: days, now: now).byDay
+    }
+
+    public func scanProjectsUsage(days: Int = 365, now: Date = Date()) -> ProviderUsageAggregate {
         let projectsDir = claudeDirURL.appendingPathComponent("projects", isDirectory: true)
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: now)
         let startDate = cal.date(byAdding: .day, value: -(max(1, days) - 1), to: todayStart) ?? todayStart
         let cutoffStart = startDate.timeIntervalSince1970
+        let todayKey = Self.dayKey(for: now)
+        let recentHourlyCutoffKey = Self.dayKey(for: cal.date(byAdding: .day, value: -2, to: todayStart) ?? todayStart)
 
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: projectsDir,
             includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
-        ) else { return [:] }
+        ) else { return .empty }
 
-        var merged: [String: DailyUsageStats] = [:]
+        var merged = ProviderUsageAggregate.empty
 
         for case let fileURL as URL in enumerator {
             guard fileURL.pathExtension == "jsonl" else { continue }
@@ -141,25 +153,23 @@ public final class ClaudeCollector: @unchecked Sendable {
                   let mtime = rv.contentModificationDate?.timeIntervalSince1970,
                   mtime >= cutoffStart else { continue }
             let size = Int64(rv.fileSize ?? 0)
-            let key = FileCacheKey(mtime: mtime, size: size)
+            let cachePath = "claude:\(fileURL.path)"
 
-            let byDay: [String: DailyUsageStats]
-            if let hit = lock.withLock({ fileCache[fileURL.path] }), hit.key == key, hit.cutoffStart == cutoffStart {
-                byDay = hit.byDay
+            let entry: HistoryFileCache.CachedEntry
+            if let hit = fileCache.lookup(path: cachePath, mtime: mtime, size: size) {
+                entry = hit
             } else {
-                byDay = Self.parseProjectJsonlByDay(
+                entry = Self.parseProjectJsonlEntry(
                     url: fileURL,
-                    cutoffStart: cutoffStart,
-                    fallbackDayKey: Self.dayKey(for: Date(timeIntervalSince1970: mtime))
+                    mtime: mtime,
+                    size: size,
+                    fallbackDate: Date(timeIntervalSince1970: mtime),
+                    recentHourlyCutoffKey: recentHourlyCutoffKey
                 )
-                lock.withLock {
-                    fileCache[fileURL.path] = CachedProjectFile(key: key, cutoffStart: cutoffStart, byDay: byDay)
-                }
+                fileCache.store(path: cachePath, entry: entry)
             }
 
-            for (dk, st) in byDay {
-                merged[dk] = (merged[dk] ?? .empty).adding(st)
-            }
+            merged.merge(entry, todayKey: todayKey)
         }
 
         return merged
@@ -172,6 +182,7 @@ public final class ClaudeCollector: @unchecked Sendable {
 
     private struct MessageUsageEntry {
         var dayKey: String
+        var hour: Int
         var model: String
         var input: Int64
         var cacheRead: Int64
@@ -199,8 +210,34 @@ public final class ClaudeCollector: @unchecked Sendable {
         cutoffStart: TimeInterval,
         fallbackDayKey: String
     ) -> [String: DailyUsageStats] {
-        guard let fp = fopen(url.path, "r") else { return [:] }
+        parseProjectJsonlEntry(
+            url: url,
+            mtime: 0,
+            size: 0,
+            fallbackDate: Date(),
+            recentHourlyCutoffKey: "9999-99-99",
+            cutoffStart: cutoffStart,
+            fallbackDayKeyOverride: fallbackDayKey
+        ).byDay
+    }
+
+    public static func parseProjectJsonlEntry(
+        url: URL,
+        mtime: TimeInterval,
+        size: Int64,
+        fallbackDate: Date,
+        recentHourlyCutoffKey: String,
+        cutoffStart: TimeInterval = 0,
+        fallbackDayKeyOverride: String? = nil
+    ) -> HistoryFileCache.CachedEntry {
+        guard let fp = fopen(url.path, "r") else {
+            return HistoryFileCache.CachedEntry(mtime: mtime, size: size, byDay: [:])
+        }
         defer { fclose(fp) }
+
+        let cal = Calendar.current
+        let fallbackDayKey = fallbackDayKeyOverride ?? dayKey(for: fallbackDate)
+        let fallbackHour = cal.component(.hour, from: fallbackDate)
 
         let iso1 = ISO8601DateFormatter()
         iso1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -228,10 +265,12 @@ public final class ClaudeCollector: @unchecked Sendable {
                   let usage = msg["usage"] as? [String: Any] else { continue }
 
             var msgDayKey = fallbackDayKey
+            var msgHour = fallbackHour
             if let tsStr = obj["timestamp"] as? String,
                let tsDate = iso1.date(from: tsStr) ?? iso2.date(from: tsStr) {
-                if tsDate.timeIntervalSince1970 < cutoffStart { continue }
+                if cutoffStart > 0 && tsDate.timeIntervalSince1970 < cutoffStart { continue }
                 msgDayKey = dayKey(for: tsDate)
+                msgHour = cal.component(.hour, from: tsDate)
             }
 
             let model = (msg["model"] as? String) ?? ""
@@ -281,6 +320,7 @@ public final class ClaudeCollector: @unchecked Sendable {
             } else {
                 dedupByMsgId[key] = MessageUsageEntry(
                     dayKey: msgDayKey,
+                    hour: msgHour,
                     model: model,
                     input: rawIn,
                     cacheRead: cacheRead,
@@ -293,6 +333,8 @@ public final class ClaudeCollector: @unchecked Sendable {
         }
 
         var buckets: [String: DailyUsageStats] = [:]
+        var models: [String: DailyUsageStats] = [:]
+        var hourly: [String: [Int: DailyUsageStats]] = [:]
         for entry in dedupByMsgId.values {
             let cost = PricingEngine.estimateCostUsd(
                 model: entry.model,
@@ -313,8 +355,20 @@ public final class ClaudeCollector: @unchecked Sendable {
                 requestCount: 1
             )
             buckets[entry.dayKey] = (buckets[entry.dayKey] ?? .empty).adding(inc)
+            models[entry.model] = (models[entry.model] ?? .empty).adding(inc)
+            if entry.dayKey >= recentHourlyCutoffKey {
+                var dh = hourly[entry.dayKey] ?? [:]
+                dh[entry.hour] = (dh[entry.hour] ?? .empty).adding(inc)
+                hourly[entry.dayKey] = dh
+            }
         }
-        return buckets
+        return HistoryFileCache.CachedEntry(
+            mtime: mtime,
+            size: size,
+            byDay: buckets,
+            byModel: models,
+            hourlyByDay: hourly
+        )
     }
 
     private static func int64(_ val: Any?) -> Int64 {

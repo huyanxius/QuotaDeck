@@ -15,22 +15,23 @@ public final class AntigravityCollector: @unchecked Sendable {
 
     private let homeURL: URL
     private let telemetryFileURL: URL
-    private let lock = NSLock()
-    private var dbCache: [String: DbDailyAggregate] = [:]
+    private let fileCache: HistoryFileCache
 
     public init(
         homeURL: URL = FileManager.default.homeDirectoryForCurrentUser,
-        telemetryFileURL: URL? = nil
+        telemetryFileURL: URL? = nil,
+        fileCache: HistoryFileCache = .shared
     ) {
         self.homeURL = homeURL
         self.telemetryFileURL = telemetryFileURL
             ?? homeURL.appendingPathComponent(".local/share/quota-deck/agy-telemetry.json")
+        self.fileCache = fileCache
     }
 
-    public func collect(now: Date = Date()) async -> (snapshot: ProviderSnapshot, accounts: [AgyAccountBrief], healthyBackups: Int, dailyByKey: [String: DailyUsageStats]) {
-        let dailyByKey = scanRecentDbUsage(days: 7, now: now)
+    public func collect(now: Date = Date(), days: Int = 7) async -> (snapshot: ProviderSnapshot, accounts: [AgyAccountBrief], healthyBackups: Int, usage: ProviderUsageAggregate) {
+        let usage = scanDbUsage(days: days, now: now)
         let todayKey = Self.dayKey(for: now)
-        let todayUsage = dailyByKey[todayKey] ?? .empty
+        let todayUsage = usage.byDay[todayKey] ?? .empty
 
         if let exported = readSanitizedPluginTelemetry(now: now) {
             return (
@@ -47,7 +48,7 @@ public final class AntigravityCollector: @unchecked Sendable {
                 ),
                 accounts: exported.accounts,
                 healthyBackups: exported.healthyBackups,
-                dailyByKey: dailyByKey
+                usage: usage
             )
         }
 
@@ -67,7 +68,7 @@ public final class AntigravityCollector: @unchecked Sendable {
                 ),
                 accounts: [],
                 healthyBackups: 0,
-                dailyByKey: dailyByKey
+                usage: usage
             )
         }
 
@@ -85,7 +86,7 @@ public final class AntigravityCollector: @unchecked Sendable {
             ),
             accounts: [],
             healthyBackups: 0,
-            dailyByKey: dailyByKey
+            usage: usage
         )
     }
 
@@ -358,16 +359,21 @@ public final class AntigravityCollector: @unchecked Sendable {
     }
 
     public func scanRecentDbUsage(days: Int = 7, now: Date = Date()) -> [String: DailyUsageStats] {
+        scanDbUsage(days: days, now: now).byDay
+    }
+
+    public func scanDbUsage(days: Int = 365, now: Date = Date()) -> ProviderUsageAggregate {
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: now)
         let startDate = cal.date(byAdding: .day, value: -(max(1, days) - 1), to: todayStart) ?? todayStart
         let cutoffStart = startDate.timeIntervalSince1970
+        let todayKey = Self.dayKey(for: now)
         let dirs = [
             homeURL.appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true),
             homeURL.appendingPathComponent(".gemini/antigravity-cli/conversations", isDirectory: true),
         ]
 
-        var merged: [String: DailyUsageStats] = [:]
+        var merged = ProviderUsageAggregate.empty
 
         for dir in dirs {
             guard let files = try? FileManager.default.contentsOfDirectory(
@@ -383,28 +389,23 @@ public final class AntigravityCollector: @unchecked Sendable {
                     continue
                 }
                 let size = Int64(rv.fileSize ?? 0)
-                let key = FileCacheKey(mtime: mtime, size: size)
+                let cachePath = "agy:\(url.path)"
 
-                let cached: [String: DailyUsageStats]? = lock.withLock {
-                    if let hit = dbCache[url.path], hit.key == key, hit.cutoffStart == cutoffStart {
-                        return hit.byDay
-                    }
-                    return nil
-                }
-
-                let byDay: [String: DailyUsageStats]
-                if let cached {
-                    byDay = cached
+                let entry: HistoryFileCache.CachedEntry
+                if let hit = fileCache.lookup(path: cachePath, mtime: mtime, size: size) {
+                    entry = hit
                 } else {
-                    byDay = parseConversationDbByDay(at: url, cutoffStart: cutoffStart, fallbackDayKey: Self.dayKey(for: Date(timeIntervalSince1970: mtime)))
-                    lock.withLock {
-                        dbCache[url.path] = DbDailyAggregate(key: key, cutoffStart: cutoffStart, byDay: byDay)
-                    }
+                    entry = parseConversationDbEntry(
+                        at: url,
+                        mtime: mtime,
+                        size: size,
+                        fallbackDate: Date(timeIntervalSince1970: mtime),
+                        recentHourlyCutoffKey: Self.dayKey(for: cal.date(byAdding: .day, value: -2, to: todayStart) ?? todayStart)
+                    )
+                    fileCache.store(path: cachePath, entry: entry)
                 }
 
-                for (dayKey, stats) in byDay {
-                    merged[dayKey] = (merged[dayKey] ?? .empty).adding(stats)
-                }
+                merged.merge(entry, todayKey: todayKey)
             }
         }
 
@@ -424,7 +425,13 @@ public final class AntigravityCollector: @unchecked Sendable {
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 
-    private func parseConversationDbByDay(at url: URL, cutoffStart: TimeInterval, fallbackDayKey: String) -> [String: DailyUsageStats] {
+    private func parseConversationDbEntry(
+        at url: URL,
+        mtime: TimeInterval,
+        size: Int64,
+        fallbackDate: Date,
+        recentHourlyCutoffKey: String
+    ) -> HistoryFileCache.CachedEntry {
         // WAL-mode SQLite files without an existing -wal/-shm sibling fail SQLITE_OPEN_READONLY;
         // fall back to URI ?immutable=1 so we read the committed snapshot cleanly with zero stderr noise.
         let hasWalSibling = FileManager.default.fileExists(atPath: url.path + "-wal")
@@ -456,15 +463,21 @@ public final class AntigravityCollector: @unchecked Sendable {
         }
 
         guard let db, let stmt else {
-            return [:]
+            return HistoryFileCache.CachedEntry(mtime: mtime, size: size, byDay: [:])
         }
         defer {
             sqlite3_finalize(stmt)
             sqlite3_close(db)
         }
 
+        let cal = Calendar.current
+        let fallbackDayKey = Self.dayKey(for: fallbackDate)
+        let fallbackHour = cal.component(.hour, from: fallbackDate)
+
         var seenResponseIds = Set<String>()
         var buckets: [String: DailyUsageStats] = [:]
+        var models: [String: DailyUsageStats] = [:]
+        var hourly: [String: [Int: DailyUsageStats]] = [:]
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             autoreleasepool {
@@ -473,18 +486,18 @@ public final class AntigravityCollector: @unchecked Sendable {
                 guard len > 0 else { return }
                 let blob = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
                 guard let rec = Self.parseGenMetadataProto(blob) else { return }
-                if rec.timestampSec > 0 && Double(rec.timestampSec) < cutoffStart { return }
                 if !rec.responseId.isEmpty {
                     if seenResponseIds.contains(rec.responseId) { return }
                     seenResponseIds.insert(rec.responseId)
                 }
-                let dayKey = rec.timestampSec > 0
-                    ? Self.dayKey(for: Date(timeIntervalSince1970: Double(rec.timestampSec)))
-                    : fallbackDayKey
-                // Field #3 is already total output (#9 text + #10 thinking); never add them together.
+                let recDate = rec.timestampSec > 0 ? Date(timeIntervalSince1970: Double(rec.timestampSec)) : fallbackDate
+                let dayKey = rec.timestampSec > 0 ? Self.dayKey(for: recDate) : fallbackDayKey
+                let hour = rec.timestampSec > 0 ? cal.component(.hour, from: recDate) : fallbackHour
+
                 let effectiveOut = rec.totalOutput > 0 ? rec.totalOutput : (rec.textOutput + rec.reasoningOutput)
+                let modelKey = rec.model.isEmpty ? "gemini-pro" : rec.model
                 let cost = PricingEngine.estimateCostUsd(
-                    model: rec.model,
+                    model: modelKey,
                     netInput: rec.newInput,
                     cachedRead: rec.cacheRead,
                     cacheWrite5m: 0,
@@ -500,10 +513,22 @@ public final class AntigravityCollector: @unchecked Sendable {
                     requestCount: 1
                 )
                 buckets[dayKey] = (buckets[dayKey] ?? .empty).adding(inc)
+                models[modelKey] = (models[modelKey] ?? .empty).adding(inc)
+                if dayKey >= recentHourlyCutoffKey {
+                    var dayHours = hourly[dayKey] ?? [:]
+                    dayHours[hour] = (dayHours[hour] ?? .empty).adding(inc)
+                    hourly[dayKey] = dayHours
+                }
             }
         }
 
-        return buckets
+        return HistoryFileCache.CachedEntry(
+            mtime: mtime,
+            size: size,
+            byDay: buckets,
+            byModel: models,
+            hourlyByDay: hourly
+        )
     }
 
     // MARK: - Minimal Wire-Format Protobuf Reader for Antigravity gen_metadata

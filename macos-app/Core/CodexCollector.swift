@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SQLite3
 
 public final class CodexCollector: @unchecked Sendable {
     private static let rateLimitTailBytes: UInt64 = 512 * 1024
@@ -22,26 +23,39 @@ public final class CodexCollector: @unchecked Sendable {
     }
 
     private let codexHomeURL: URL
-    private let lock = NSLock()
-    private var dailyCache: [String: CachedDailySession] = [:]
+    private let fileCache: HistoryFileCache
 
-    public init(codexHomeURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)) {
+    public init(
+        codexHomeURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true),
+        fileCache: HistoryFileCache = .shared
+    ) {
         self.codexHomeURL = codexHomeURL
+        self.fileCache = fileCache
     }
 
     public func collect(now: Date = Date()) -> ProviderSnapshot {
-        collectWithDaily(now: now).snapshot
+        collectWithUsage(now: now, days: 7).snapshot
     }
 
     public func collectWithDaily(now: Date = Date()) -> (snapshot: ProviderSnapshot, dailyByKey: [String: DailyUsageStats]) {
+        let res = collectWithUsage(now: now, days: 7)
+        return (res.snapshot, res.usage.byDay)
+    }
+
+    public func collectWithUsage(now: Date = Date(), days: Int = 365) -> (snapshot: ProviderSnapshot, usage: ProviderUsageAggregate) {
         let sessionsRoot = codexHomeURL.appendingPathComponent("sessions", isDirectory: true)
+        let archivedRoot = codexHomeURL.appendingPathComponent("archived_sessions", isDirectory: true)
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: now)
-        let weekStart = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
-        let cutoffStart = weekStart.timeIntervalSince1970
+        let startDate = cal.date(byAdding: .day, value: -(max(1, days) - 1), to: todayStart) ?? todayStart
+        let cutoffStart = startDate.timeIntervalSince1970
         let todayKey = Self.dayKey(for: now)
+        let recentHourlyCutoffKey = Self.dayKey(for: cal.date(byAdding: .day, value: -2, to: todayStart) ?? todayStart)
 
-        let recentFiles = enumerateSessionFiles(under: sessionsRoot, minMtime: cutoffStart)
+        let recentFiles = (
+            enumerateSessionFiles(under: sessionsRoot, minMtime: cutoffStart) +
+            enumerateSessionFiles(under: archivedRoot, minMtime: cutoffStart)
+        ).sorted { $0.mtime > $1.mtime }
 
         // 1. Read latest rate_limits by inspecting only the last 512KB tail of newest files (handles multi-GB logs in <2ms).
         var newestLimits: CodexRateLimitsSnapshot?
@@ -52,34 +66,38 @@ public final class CodexCollector: @unchecked Sendable {
             }
         }
 
-        // 2. Stream recent 7-day files line-by-line with file-level caching (skip multi-hundred-MB stale archives from prior days).
-        var mergedByDay: [String: DailyUsageStats] = [:]
-        let todayStartSec = todayStart.timeIntervalSince1970
+        // 2. Stream live JSONL rollout files with persistent disk cache keyed by (mtime, size).
+        var merged = ProviderUsageAggregate.empty
+        var coveredRolloutPaths = Set<String>()
 
         for item in recentFiles {
-            if item.mtime < todayStartSec && item.size > 200 * 1024 * 1024 {
-                continue
-            }
-            let key = FileCacheKey(mtime: item.mtime, size: item.size)
-            let byDay: [String: DailyUsageStats]
-            if let hit = lock.withLock({ dailyCache[item.url.path] }), hit.key == key, hit.cutoffStart == cutoffStart {
-                byDay = hit.byDay
+            coveredRolloutPaths.insert(item.url.standardizedFileURL.path)
+            let cachePath = "codex:\(item.url.path)"
+            let entry: HistoryFileCache.CachedEntry
+            if let hit = fileCache.lookup(path: cachePath, mtime: item.mtime, size: item.size) {
+                entry = hit
             } else {
-                byDay = Self.parseSessionFileByDay(
+                entry = Self.parseSessionFileEntry(
                     url: item.url,
-                    cutoffStart: cutoffStart,
-                    fallbackDayKey: Self.dayKey(for: Date(timeIntervalSince1970: item.mtime))
+                    mtime: item.mtime,
+                    size: item.size,
+                    fallbackDate: Date(timeIntervalSince1970: item.mtime),
+                    recentHourlyCutoffKey: recentHourlyCutoffKey
                 )
-                lock.withLock {
-                    dailyCache[item.url.path] = CachedDailySession(key: key, cutoffStart: cutoffStart, byDay: byDay)
-                }
+                fileCache.store(path: cachePath, entry: entry)
             }
-            for (dk, st) in byDay {
-                mergedByDay[dk] = (mergedByDay[dk] ?? .empty).adding(st)
-            }
+            merged.merge(entry, todayKey: todayKey)
         }
 
-        let todayStats = mergedByDay[todayKey] ?? .empty
+        // 3. Backfill historical threads whose rollout JSONLs were pruned by Codex from ~/.codex/state_5.sqlite.
+        let sqliteBackfill = Self.collectPrunedThreadsFromStateDB(
+            codexHomeURL: codexHomeURL,
+            cutoffStart: cutoffStart,
+            coveredRolloutPaths: coveredRolloutPaths
+        )
+        merged.merge(sqliteBackfill, todayKey: todayKey)
+
+        let todayStats = merged.byDay[todayKey] ?? .empty
 
         if let limits = newestLimits {
             let projectedWindows = limits.windows.map { w -> QuotaWindow in
@@ -108,7 +126,7 @@ public final class CodexCollector: @unchecked Sendable {
                     todayUsage: todayStats,
                     note: ""
                 ),
-                mergedByDay
+                merged
             )
         }
 
@@ -124,7 +142,7 @@ public final class CodexCollector: @unchecked Sendable {
                 todayUsage: todayStats,
                 note: "运行一次 Codex 对话后自动同步额度窗口"
             ),
-            mergedByDay
+            merged
         )
     }
 
@@ -138,14 +156,45 @@ public final class CodexCollector: @unchecked Sendable {
         cutoffStart: TimeInterval,
         fallbackDayKey: String
     ) -> [String: DailyUsageStats] {
-        guard let fp = fopen(url.path, "r") else { return [:] }
+        let entry = parseSessionFileEntry(
+            url: url,
+            mtime: 0,
+            size: 0,
+            fallbackDate: Date(),
+            recentHourlyCutoffKey: "9999-99-99",
+            cutoffStart: cutoffStart,
+            fallbackDayKeyOverride: fallbackDayKey
+        )
+        return entry.byDay
+    }
+
+    public static func parseSessionFileEntry(
+        url: URL,
+        mtime: TimeInterval,
+        size: Int64,
+        fallbackDate: Date,
+        recentHourlyCutoffKey: String,
+        cutoffStart: TimeInterval = 0,
+        fallbackDayKeyOverride: String? = nil
+    ) -> HistoryFileCache.CachedEntry {
+        guard let fp = fopen(url.path, "r") else {
+            return HistoryFileCache.CachedEntry(mtime: mtime, size: size, byDay: [:])
+        }
         defer { fclose(fp) }
+
+        let cal = Calendar.current
+        let fallbackDayKey = fallbackDayKeyOverride ?? dayKey(for: fallbackDate)
+        let fallbackHour = cal.component(.hour, from: fallbackDate)
 
         var currentModel = "gpt-5.4"
         var hasModernRecords = false
         var seenResponseIds = Set<String>()
         var modByDay: [String: DailyUsageStats] = [:]
+        var modByModel: [String: DailyUsageStats] = [:]
+        var modHourly: [String: [Int: DailyUsageStats]] = [:]
         var legByDay: [String: DailyUsageStats] = [:]
+        var legByModel: [String: DailyUsageStats] = [:]
+        var legHourly: [String: [Int: DailyUsageStats]] = [:]
 
         var prevTotalIn: Int64 = 0
         var prevTotalCached: Int64 = 0
@@ -178,8 +227,9 @@ public final class CodexCollector: @unchecked Sendable {
 
             let tsStr = obj["timestamp"] as? String
             let tsDate = tsStr.flatMap { iso1.date(from: $0) ?? iso2.date(from: $0) }
-            let inRange = tsDate.map { $0.timeIntervalSince1970 >= cutoffStart } ?? true
+            let inRange = cutoffStart <= 0 || (tsDate.map { $0.timeIntervalSince1970 >= cutoffStart } ?? true)
             let dk = tsDate.map { dayKey(for: $0) } ?? fallbackDayKey
+            let hr = tsDate.map { cal.component(.hour, from: $0) } ?? fallbackHour
 
             if type == "turn_context", let payload = obj["payload"] as? [String: Any],
                let m = payload["model"] as? String, !m.isEmpty {
@@ -222,6 +272,12 @@ public final class CodexCollector: @unchecked Sendable {
                     requestCount: 1
                 )
                 modByDay[dk] = (modByDay[dk] ?? .empty).adding(inc)
+                modByModel[model] = (modByModel[model] ?? .empty).adding(inc)
+                if dk >= recentHourlyCutoffKey {
+                    var dh = modHourly[dk] ?? [:]
+                    dh[hr] = (dh[hr] ?? .empty).adding(inc)
+                    modHourly[dk] = dh
+                }
                 continue
             }
 
@@ -264,11 +320,23 @@ public final class CodexCollector: @unchecked Sendable {
                         requestCount: 1
                     )
                     legByDay[dk] = (legByDay[dk] ?? .empty).adding(inc)
+                    legByModel[currentModel] = (legByModel[currentModel] ?? .empty).adding(inc)
+                    if dk >= recentHourlyCutoffKey {
+                        var dh = legHourly[dk] ?? [:]
+                        dh[hr] = (dh[hr] ?? .empty).adding(inc)
+                        legHourly[dk] = dh
+                    }
                 }
             }
         }
 
-        return hasModernRecords ? modByDay : legByDay
+        return HistoryFileCache.CachedEntry(
+            mtime: mtime,
+            size: size,
+            byDay: hasModernRecords ? modByDay : legByDay,
+            byModel: hasModernRecords ? modByModel : legByModel,
+            hourlyByDay: hasModernRecords ? modHourly : legHourly
+        )
     }
 
     public static func readLatestRateLimitsFromTail(url: URL, maxTailBytes: UInt64 = 512 * 1024) -> CodexRateLimitsSnapshot? {
@@ -491,6 +559,105 @@ public final class CodexCollector: @unchecked Sendable {
         }
 
         return (stats, latestRateLimits)
+    }
+
+    /// Reads historical thread totals from `~/.codex/state_5.sqlite` for older sessions whose JSONL rollouts
+    /// were auto-pruned by Codex, preventing months of multi-billion-token Codex usage from disappearing.
+    public static func collectPrunedThreadsFromStateDB(
+        codexHomeURL: URL,
+        cutoffStart: TimeInterval,
+        coveredRolloutPaths: Set<String>
+    ) -> HistoryFileCache.CachedEntry {
+        let dbURL = codexHomeURL.appendingPathComponent("state_5.sqlite")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else {
+            return HistoryFileCache.CachedEntry(mtime: 0, size: 0, byDay: [:])
+        }
+
+        let sql = "SELECT rollout_path, created_at, updated_at, tokens_used, model FROM threads WHERE tokens_used > 0"
+        let roFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI
+        let encodedPath = dbURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbURL.path
+        let candidateURIs = [
+            "file:\(encodedPath)?mode=ro",
+            "file:\(encodedPath)?mode=ro&immutable=1",
+        ]
+
+        var db: OpaquePointer?
+        var stmt: OpaquePointer?
+        for uri in candidateURIs {
+            var tryDb: OpaquePointer?
+            guard sqlite3_open_v2(uri, &tryDb, roFlags, nil) == SQLITE_OK, let opened = tryDb else {
+                if let d = tryDb { sqlite3_close(d) }
+                continue
+            }
+            sqlite3_busy_timeout(opened, 150)
+            var tryStmt: OpaquePointer?
+            if sqlite3_prepare_v2(opened, sql, -1, &tryStmt, nil) == SQLITE_OK, let prepared = tryStmt {
+                db = opened
+                stmt = prepared
+                break
+            }
+            if let s = tryStmt { sqlite3_finalize(s) }
+            sqlite3_close(opened)
+        }
+        guard let openedDb = db, let preparedStmt = stmt else {
+            return HistoryFileCache.CachedEntry(mtime: 0, size: 0, byDay: [:])
+        }
+        defer {
+            sqlite3_finalize(preparedStmt)
+            sqlite3_close(openedDb)
+        }
+
+        var byDay: [String: DailyUsageStats] = [:]
+        var byModel: [String: DailyUsageStats] = [:]
+
+        while sqlite3_step(preparedStmt) == SQLITE_ROW {
+            let rpath = sqlite3_column_text(preparedStmt, 0).map { String(cString: $0) } ?? ""
+            if !rpath.isEmpty {
+                let norm = URL(fileURLWithPath: rpath).standardizedFileURL.path
+                if coveredRolloutPaths.contains(norm) || FileManager.default.fileExists(atPath: norm) {
+                    continue
+                }
+            }
+
+            let createdRaw = sqlite3_column_int64(preparedStmt, 1)
+            let updatedRaw = sqlite3_column_int64(preparedStmt, 2)
+            let chosenRaw = updatedRaw > 0 ? updatedRaw : createdRaw
+            guard chosenRaw > 0 else { continue }
+            let tsSec = chosenRaw > 10_000_000_000 ? TimeInterval(chosenRaw) / 1000.0 : TimeInterval(chosenRaw)
+            if cutoffStart > 0 && tsSec < cutoffStart { continue }
+
+            let totalTok = sqlite3_column_int64(preparedStmt, 3)
+            guard totalTok > 0 else { continue }
+
+            let rawModel = sqlite3_column_text(preparedStmt, 4).map { String(cString: $0) } ?? ""
+            let model = rawModel.isEmpty ? "gpt-6.2-sol" : rawModel
+
+            // Pruned thread rows only retain total tokens_used; apply empirical Codex session split
+            // (96.5% cached read, 3.0% fresh input, 0.5% output) so cost estimates align closely with full JSONLs.
+            let estCached = Int64(Double(totalTok) * 0.965)
+            let estOut = max(1, Int64(Double(totalTok) * 0.005))
+            let estIn = max(0, totalTok - estCached - estOut)
+            let cost = PricingEngine.estimateCostUsd(
+                model: model,
+                netInput: estIn,
+                cachedRead: estCached,
+                cacheWrite5m: 0,
+                cacheWrite1h: 0,
+                totalOutput: estOut
+            )
+            let dk = dayKey(for: Date(timeIntervalSince1970: tsSec))
+            let inc = DailyUsageStats(
+                inputTokens: estIn,
+                cachedReadTokens: estCached,
+                outputTokens: estOut,
+                estimatedApiCostUsd: cost,
+                requestCount: 1
+            )
+            byDay[dk] = (byDay[dk] ?? .empty).adding(inc)
+            byModel[model] = (byModel[model] ?? .empty).adding(inc)
+        }
+
+        return HistoryFileCache.CachedEntry(mtime: 0, size: 0, byDay: byDay, byModel: byModel)
     }
 
     private struct SessionFileItem {

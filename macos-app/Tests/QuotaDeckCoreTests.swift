@@ -4,8 +4,8 @@ import XCTest
 
 final class QuotaDeckCoreTests: XCTestCase {
     func testClaudePricingDistinguishes1hCacheAndLongContext() {
-        // 1M ephemeral_1h cache write on Opus = $30 (2x $15), NOT 1.25x ($18.75)
-        let normal1h = PricingEngine.estimateCostUsd(
+        // Opus 4.5+/5.5 standard 1h cache write = $10/M (2x $5), NOT legacy $30/M
+        let modern1h = PricingEngine.estimateCostUsd(
             model: "claude-opus-5-5",
             netInput: 10,
             cachedRead: 0,
@@ -13,7 +13,18 @@ final class QuotaDeckCoreTests: XCTestCase {
             cacheWrite1h: 100_000,
             totalOutput: 0
         )
-        XCTAssertEqual(normal1h, 3.0, accuracy: 0.001)
+        XCTAssertEqual(modern1h, 1.0, accuracy: 0.001)
+
+        // Legacy Opus 4.1 retains $15/$75 base -> 1h cache write = $30/M
+        let legacy1h = PricingEngine.estimateCostUsd(
+            model: "claude-opus-4-1",
+            netInput: 10,
+            cachedRead: 0,
+            cacheWrite5m: 0,
+            cacheWrite1h: 100_000,
+            totalOutput: 0
+        )
+        XCTAssertEqual(legacy1h, 3.0, accuracy: 0.001)
 
         // >200k total context (mostly cachedRead) must trigger 2x input/cache & 1.5x output multipliers
         let longCtx = PricingEngine.estimateCostUsd(
@@ -85,6 +96,27 @@ final class QuotaDeckCoreTests: XCTestCase {
         XCTAssertEqual(res.rateLimits?.windows.count, 1)
         XCTAssertEqual(res.rateLimits?.windows.first?.label, "7天")
         XCTAssertEqual(res.rateLimits?.windows.first?.remainingPercent ?? 0, 77.5, accuracy: 0.01)
+
+        // Verify Codex pricing differentiates Astra ($5/$25/$0.50) vs Sol ($1.25/$10/$0.125)
+        let astraCost = PricingEngine.estimateCostUsd(
+            model: "gpt-6.3-astra",
+            netInput: 1_000_000,
+            cachedRead: 10_000_000,
+            cacheWrite5m: 0,
+            cacheWrite1h: 0,
+            totalOutput: 100_000
+        )
+        XCTAssertEqual(astraCost, 5.0 + 5.0 + 2.5, accuracy: 0.01)
+
+        let solCost = PricingEngine.estimateCostUsd(
+            model: "gpt-6.2-sol",
+            netInput: 1_000_000,
+            cachedRead: 10_000_000,
+            cacheWrite5m: 0,
+            cacheWrite1h: 0,
+            totalOutput: 100_000
+        )
+        XCTAssertEqual(solCost, 1.25 + 1.25 + 1.0, accuracy: 0.01)
     }
 
     func testAntigravityProtoParsingDoesNotDoubleCountTotalOutput() {
@@ -188,5 +220,48 @@ final class QuotaDeckCoreTests: XCTestCase {
         )
         XCTAssertEqual(trend.count, 7)
         XCTAssertEqual(trend.last?.label, "今天")
+    }
+
+    func testFullDailyHistoryMonthlyRollupAndDiskCache() throws {
+        let now = Date()
+        let agyByDay: [String: DailyUsageStats] = [
+            "2026-10-12": DailyUsageStats(inputTokens: 1_000, outputTokens: 500, estimatedApiCostUsd: 12.5, requestCount: 3),
+            "2026-11-05": DailyUsageStats(inputTokens: 2_000, outputTokens: 1_000, estimatedApiCostUsd: 25.0, requestCount: 5),
+        ]
+        let claudeByDay: [String: DailyUsageStats] = [
+            "2026-11-05": DailyUsageStats(inputTokens: 500, outputTokens: 200, estimatedApiCostUsd: 8.0, requestCount: 2),
+        ]
+
+        let full = DesktopTelemetry.buildFullDailyHistory(
+            now: now,
+            agyByDay: agyByDay,
+            codexByDay: [:],
+            claudeByDay: claudeByDay
+        )
+        let snap = ProviderSnapshot(kind: .antigravity, connected: true, accountLabel: "A", tierLabel: "", sourceLabel: "", updatedAt: now, windows: [])
+        let telemetry = DesktopTelemetry(
+            antigravity: snap,
+            codex: ProviderSnapshot(kind: .codex, connected: false, accountLabel: "C", tierLabel: "", sourceLabel: "", updatedAt: nil, windows: []),
+            claude: ProviderSnapshot(kind: .claude, connected: false, accountLabel: "CL", tierLabel: "", sourceLabel: "", updatedAt: nil, windows: []),
+            dailyHistory: full
+        )
+
+        XCTAssertEqual(telemetry.allTimeTotalCostUsd, 45.5, accuracy: 0.01)
+        XCTAssertEqual(telemetry.activeDayCount, 2)
+        let months = telemetry.monthlyRollup()
+        XCTAssertEqual(months.map(\.monthKey), ["2026-10", "2026-11"])
+        XCTAssertEqual(months.last?.totalCostUsd ?? 0, 33.0, accuracy: 0.01)
+        XCTAssertEqual(telemetry.dailySeries(days: 30, now: now).count, 30)
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("qd-cache-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let cache1 = HistoryFileCache(fileURL: tmp)
+        cache1.store(path: "k", entry: .init(mtime: 1234.5, size: 99, byDay: agyByDay))
+        cache1.flushIfNeeded()
+
+        let cache2 = HistoryFileCache(fileURL: tmp)
+        let hit = cache2.lookup(path: "k", mtime: 1234.5, size: 99)
+        XCTAssertEqual(hit?.byDay["2026-10-12"]?.estimatedApiCostUsd ?? 0, 12.5, accuracy: 0.001)
+        XCTAssertNil(cache2.lookup(path: "k", mtime: 1234.5, size: 100))
     }
 }
