@@ -28,6 +28,30 @@ pluginkit -e use -i dev.ianliu.quotadeck.widget >/dev/null 2>&1 || true
 killall chronod NotificationCenter 2>/dev/null || true
 sleep 1.2
 
-open "$APP_DST"
+# Launch via a user LaunchAgent (parented by launchd rather than a parent terminal/IDE process)
+# so macOS 26 Tahoe attributes menu bar visibility directly to dev.ianliu.quotadeck.
+LAUNCH_AGENT_DIR="$HOME/Library/LaunchAgents"
+LAUNCH_AGENT_PLIST="$LAUNCH_AGENT_DIR/dev.ianliu.quotadeck.plist"
+UID_NUM="$(id -u)"
+mkdir -p "$LAUNCH_AGENT_DIR"
+cat > "$LAUNCH_AGENT_PLIST" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.ianliu.quotadeck</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/QuotaDeck.app/Contents/MacOS/QuotaDeck</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+PLIST
 
-echo "Installed and launched $APP_DST"
+launchctl bootout "gui/$UID_NUM/dev.ianliu.quotadeck" 2>/dev/null || true
+launchctl bootstrap "gui/$UID_NUM" "$LAUNCH_AGENT_PLIST"
+
+echo "Installed and launched $APP_DST via LaunchAgent"
