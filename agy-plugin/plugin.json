@@ -1,7 +1,7 @@
 {
   "name": "quota-deck",
   "displayName": "Quota Deck",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Google Antigravity 2.40+ 多账号实时配额看板与统一会话安全切号插件，一屏监控全账号余量与重置倒计时，支持自动切号续聊与桌面小组件脱敏联动。",
   "license": "MIT",
   "author": "Ian Liu (based on moon16u/antigravity-account-switcher)",

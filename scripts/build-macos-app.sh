@@ -14,19 +14,25 @@ if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
 fi
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 
-# Auto-detect the first Apple Development signing identity unless overridden via env.
+# Auto-detect the first Apple Development signing identity unless ad-hoc or explicit sign id is requested.
+ADHOC_MODE="${QUOTADECK_ADHOC:-0}"
 SIGN_ID="${QUOTADECK_SIGN_ID:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1 || true)
-fi
+if [ "$ADHOC_MODE" = "1" ] || [ "$SIGN_ID" = "-" ]; then
+  SIGN_ID=""
+  TEAM_ID=""
+else
+  if [ -z "$SIGN_ID" ]; then
+    SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
+      | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1 || true)
+  fi
 
-TEAM_ID="${QUOTADECK_TEAM_ID:-}"
-if [ -z "$TEAM_ID" ] && [ -n "$SIGN_ID" ]; then
-  CERT_PEM=$(security find-certificate -c "$SIGN_ID" -p 2>/dev/null || true)
-  if [ -n "$CERT_PEM" ]; then
-    TEAM_ID=$(printf '%s\n' "$CERT_PEM" | openssl x509 -noout -subject 2>/dev/null \
-      | sed -n 's/.*OU=\([A-Z0-9]\{10\}\).*/\1/p' | head -n 1 || true)
+  TEAM_ID="${QUOTADECK_TEAM_ID:-}"
+  if [ -z "$TEAM_ID" ] && [ -n "$SIGN_ID" ]; then
+    CERT_PEM=$(security find-certificate -c "$SIGN_ID" -p 2>/dev/null || true)
+    if [ -n "$CERT_PEM" ]; then
+      TEAM_ID=$(printf '%s\n' "$CERT_PEM" | openssl x509 -noout -subject 2>/dev/null \
+        | sed -n 's/.*OU=\([A-Z0-9]\{10\}\).*/\1/p' | head -n 1 || true)
+    fi
   fi
 fi
 
@@ -227,7 +233,7 @@ if [ -n "$SIGN_ID" ]; then
     --options runtime \
     "$APP_BUNDLE"
 else
-  echo "[4/5] No Apple Development certificate found; falling back to ad-hoc signing..."
+  echo "[4/5] Ad-hoc signing bundles (App Group: $APP_GROUP)..."
   codesign --force --sign - --entitlements "$TMP_WIDGET_ENT" "$WIDGET_BUNDLE"
   codesign --force --sign - --entitlements "$TMP_APP_ENT" "$APP_BUNDLE"
 fi
