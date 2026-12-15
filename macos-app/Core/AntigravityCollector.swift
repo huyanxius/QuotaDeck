@@ -411,6 +411,13 @@ public final class AntigravityCollector: @unchecked Sendable {
         return merged
     }
 
+    private static func sqliteImmutableURI(for url: URL) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "?#")
+        let encoded = url.path.addingPercentEncoding(withAllowedCharacters: allowed) ?? url.path
+        return "file:\(encoded)?immutable=1"
+    }
+
     private static func dayKey(for date: Date) -> String {
         let cal = Calendar.current
         let c = cal.dateComponents([.year, .month, .day], from: date)
@@ -418,20 +425,43 @@ public final class AntigravityCollector: @unchecked Sendable {
     }
 
     private func parseConversationDbByDay(at url: URL, cutoffStart: TimeInterval, fallbackDayKey: String) -> [String: DailyUsageStats] {
-        var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(url.path, &db, flags, nil) == SQLITE_OK, let db else {
-            return [:]
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 150)
+        // WAL-mode SQLite files without an existing -wal/-shm sibling fail SQLITE_OPEN_READONLY;
+        // fall back to URI ?immutable=1 so we read the committed snapshot cleanly with zero stderr noise.
+        let hasWalSibling = FileManager.default.fileExists(atPath: url.path + "-wal")
+        let roAttempt = (url.path, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX)
+        let immutableAttempt = (Self.sqliteImmutableURI(for: url), SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX)
+        let attempts: [(String, Int32)] = hasWalSibling
+            ? [roAttempt, immutableAttempt]
+            : [immutableAttempt, roAttempt]
 
+        var db: OpaquePointer?
         var stmt: OpaquePointer?
         let sql = "SELECT data FROM gen_metadata"
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+
+        for (target, flags) in attempts {
+            var candidateDb: OpaquePointer?
+            guard sqlite3_open_v2(target, &candidateDb, flags, nil) == SQLITE_OK, let opened = candidateDb else {
+                if let candidateDb { sqlite3_close(candidateDb) }
+                continue
+            }
+            sqlite3_busy_timeout(opened, 150)
+            var candidateStmt: OpaquePointer?
+            if sqlite3_prepare_v2(opened, sql, -1, &candidateStmt, nil) == SQLITE_OK, let prepared = candidateStmt {
+                db = opened
+                stmt = prepared
+                break
+            }
+            if let candidateStmt { sqlite3_finalize(candidateStmt) }
+            sqlite3_close(opened)
+        }
+
+        guard let db, let stmt else {
             return [:]
         }
-        defer { sqlite3_finalize(stmt) }
+        defer {
+            sqlite3_finalize(stmt)
+            sqlite3_close(db)
+        }
 
         var seenResponseIds = Set<String>()
         var buckets: [String: DailyUsageStats] = [:]
