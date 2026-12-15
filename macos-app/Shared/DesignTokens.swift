@@ -1,83 +1,147 @@
+import AppKit
+import CoreText
 import SwiftUI
 
+public enum DeckFont {
+    private static let registeredOnce: Void = {
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "GoogleSans-Latin", withExtension: "ttf"),
+            Bundle.main.resourceURL?.appendingPathComponent("GoogleSans-Latin.ttf"),
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            if FileManager.default.fileExists(atPath: url.path) {
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+                break
+            }
+        }
+    }()
+
+    public static func ensureRegistered() {
+        _ = registeredOnce
+    }
+
+    private static let wghtAxisTag: CFNumber = NSNumber(value: 0x77676874) // 'wght'
+
+    public static func sans(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        ensureRegistered()
+        if let base = NSFont(name: "GoogleSans18pt-Regular", size: size) {
+            let axisVal: Double = {
+                switch weight {
+                case .bold, .heavy, .black: return 700.0
+                case .semibold: return 600.0
+                case .medium: return 500.0
+                default: return 400.0
+                }
+            }()
+            if axisVal == 400.0 {
+                return Font(base)
+            }
+            let baseDesc = CTFontCopyFontDescriptor(base)
+            let varDesc = CTFontDescriptorCreateCopyWithVariation(baseDesc, wghtAxisTag, CGFloat(axisVal))
+            let varied = CTFontCreateWithFontDescriptor(varDesc, size, nil)
+            return Font(varied as NSFont)
+        }
+        return .system(size: size, weight: weight, design: .default)
+    }
+
+    public static func display(_ size: CGFloat, weight: Font.Weight = .semibold) -> Font {
+        ensureRegistered()
+        return .system(size: size, weight: weight, design: .rounded)
+    }
+}
+
 public enum DeckPalette {
-    // Pure white / matte black studio palette aligned with the Antigravity sidecar UI.
-    public static let accent = Color(nsColor: NSColor(name: nil) { appearance in
+    // Authentic Google Material 3 / Gemini New Modernism tonal palette:
+    // Pure white (#FFFFFF) + soft blue-grey tonal elevation (#F0F4F9) in light mode;
+    // Gemini matte obsidian (#131314) + tonal slate (#1E1F20) in dark mode. Zero muddy borders.
+    public static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.376, green: 0.647, blue: 0.980, alpha: 1) // #60A5FA
-            : NSColor(srgbRed: 0.145, green: 0.388, blue: 0.922, alpha: 1) // #2563EB
-    })
-
-    public static let warn = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.984, green: 0.749, blue: 0.141, alpha: 1) // #FBBF24
-            : NSColor(srgbRed: 0.706, green: 0.325, blue: 0.035, alpha: 1) // #B45309
-    })
-
-    public static let danger = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.973, green: 0.443, blue: 0.443, alpha: 1) // #F87171
-            : NSColor(srgbRed: 0.863, green: 0.149, blue: 0.149, alpha: 1) // #DC2626
-    })
-
-    public static let healthyDot = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.290, green: 0.871, blue: 0.502, alpha: 1)
-            : NSColor(srgbRed: 0.086, green: 0.639, blue: 0.290, alpha: 1)
+            ? NSColor(srgbRed: 0.075, green: 0.075, blue: 0.078, alpha: 1) // #131314
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1)       // #FFFFFF
     })
 
     public static let surface = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.075, green: 0.082, blue: 0.098, alpha: 1) // #131519
-            : NSColor(srgbRed: 0.965, green: 0.969, blue: 0.976, alpha: 1) // #F6F7F9
+            ? NSColor(srgbRed: 0.118, green: 0.122, blue: 0.125, alpha: 1) // #1E1F20
+            : NSColor(srgbRed: 0.941, green: 0.957, blue: 0.976, alpha: 1) // #F0F4F9
     })
 
-    public static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
+    public static let surfaceElevated = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.043, green: 0.047, blue: 0.055, alpha: 1) // #0B0C0E
-            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1)
+            ? NSColor(srgbRed: 0.165, green: 0.173, blue: 0.184, alpha: 1) // #2A2C2F
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1)       // #FFFFFF
+    })
+
+    public static let accentContainer = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.118, green: 0.212, blue: 0.365, alpha: 1) // #1E365D
+            : NSColor(srgbRed: 0.827, green: 0.890, blue: 0.992, alpha: 1) // #D3E3FD
+    })
+
+    public static let accent = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.541, green: 0.706, blue: 0.973, alpha: 1) // #8AB4F8
+            : NSColor(srgbRed: 0.102, green: 0.451, blue: 0.910, alpha: 1) // #1A73E8
+    })
+
+    public static let warn = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.992, green: 0.839, blue: 0.388, alpha: 1) // #FDD663
+            : NSColor(srgbRed: 0.890, green: 0.455, blue: 0.000, alpha: 1) // #E37400
+    })
+
+    public static let danger = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.949, green: 0.545, blue: 0.510, alpha: 1) // #F28B82
+            : NSColor(srgbRed: 0.851, green: 0.188, blue: 0.145, alpha: 1) // #D93025
+    })
+
+    public static let healthyDot = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.506, green: 0.788, blue: 0.584, alpha: 1) // #81C995
+            : NSColor(srgbRed: 0.118, green: 0.557, blue: 0.243, alpha: 1) // #1E8E3E
     })
 
     public static let track = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(white: 1.0, alpha: 0.14)
-            : NSColor(white: 0.07, alpha: 0.13)
+            ? NSColor(white: 1.0, alpha: 0.13)
+            : NSColor(srgbRed: 0.122, green: 0.122, blue: 0.122, alpha: 0.11)
     })
 
     public static let hairline = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(white: 1.0, alpha: 0.08)
-            : NSColor(white: 0.07, alpha: 0.08)
+            : NSColor(srgbRed: 0.122, green: 0.122, blue: 0.122, alpha: 0.08)
     })
 
     public static let ink = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.925, green: 0.922, blue: 0.906, alpha: 1) // #ECEBE7
-            : NSColor(srgbRed: 0.078, green: 0.078, blue: 0.078, alpha: 1) // #141414
+            ? NSColor(srgbRed: 0.890, green: 0.890, blue: 0.890, alpha: 1) // #E3E3E3
+            : NSColor(srgbRed: 0.122, green: 0.122, blue: 0.122, alpha: 1) // #1F1F1F
     })
 
     public static let inkSecondary = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.925, green: 0.922, blue: 0.906, alpha: 0.56)
-            : NSColor(srgbRed: 0.078, green: 0.078, blue: 0.078, alpha: 0.56)
+            ? NSColor(srgbRed: 0.769, green: 0.780, blue: 0.773, alpha: 1) // #C4C7C5
+            : NSColor(srgbRed: 0.267, green: 0.278, blue: 0.275, alpha: 1) // #444746
     })
 
     public static let inkMuted = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.925, green: 0.922, blue: 0.906, alpha: 0.34)
-            : NSColor(srgbRed: 0.078, green: 0.078, blue: 0.078, alpha: 0.36)
+            ? NSColor(srgbRed: 0.557, green: 0.569, blue: 0.561, alpha: 1) // #8E918F
+            : NSColor(srgbRed: 0.455, green: 0.467, blue: 0.459, alpha: 1) // #747775
     })
 
     public static let seriesCodex = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.61, green: 0.65, blue: 0.72, alpha: 1)
-            : NSColor(srgbRed: 0.32, green: 0.36, blue: 0.44, alpha: 1)
+            ? NSColor(srgbRed: 0.686, green: 0.718, blue: 0.761, alpha: 1) // #AFB7C2
+            : NSColor(srgbRed: 0.235, green: 0.251, blue: 0.263, alpha: 1) // #3C4043
     })
 
     public static let seriesClaude = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.93, green: 0.58, blue: 0.30, alpha: 1)
-            : NSColor(srgbRed: 0.80, green: 0.43, blue: 0.14, alpha: 1)
+            ? NSColor(srgbRed: 0.910, green: 0.584, blue: 0.471, alpha: 1) // #E89578
+            : NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1) // #D97757
     })
 
     public static func barColor(for remainingPercent: Double) -> Color {
@@ -190,8 +254,8 @@ public struct MiniQuotaRing: View {
     public init(
         remainingPercent: Double?,
         isActive: Bool = false,
-        size: CGFloat = 18,
-        lineWidth: CGFloat = 2.2
+        size: CGFloat = 20,
+        lineWidth: CGFloat = 2.4
     ) {
         self.remainingPercent = remainingPercent
         self.isActive = isActive
@@ -225,72 +289,6 @@ public struct MiniQuotaRing: View {
     }
 }
 
-public struct DialQuotaRing: View {
-    public let remainingPercent: Double?
-    public let secondaryPercent: Double?
-    public let estimated: Bool
-    public let size: CGFloat
-
-    public init(
-        remainingPercent: Double?,
-        secondaryPercent: Double? = nil,
-        estimated: Bool = false,
-        size: CGFloat = 54
-    ) {
-        self.remainingPercent = remainingPercent
-        self.secondaryPercent = secondaryPercent
-        self.estimated = estimated
-        self.size = size
-    }
-
-    public var body: some View {
-        ZStack {
-            Circle()
-                .stroke(DeckPalette.track, lineWidth: 4.0)
-
-            if let pct = remainingPercent, pct > 0 {
-                Circle()
-                    .trim(from: 0, to: min(1, max(0, pct / 100)))
-                    .stroke(
-                        DeckPalette.barColor(for: pct),
-                        style: StrokeStyle(lineWidth: 4.0, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-            }
-
-            if let sec = secondaryPercent {
-                let inset = size * 0.16
-                Circle()
-                    .stroke(DeckPalette.hairline, lineWidth: 1.6)
-                    .padding(inset)
-                if sec > 0 {
-                    Circle()
-                        .trim(from: 0, to: min(1, max(0, sec / 100)))
-                        .stroke(
-                            sec <= 15 ? DeckPalette.danger : DeckPalette.inkSecondary,
-                            style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(-90))
-                        .padding(inset)
-                }
-            }
-
-            if let pct = remainingPercent {
-                Text(DeckFormat.percent(pct, estimated: estimated))
-                    .font(.system(size: size * 0.24, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(DeckPalette.ink)
-                    .minimumScaleFactor(0.75)
-                    .lineLimit(1)
-            } else {
-                Text("--")
-                    .font(.system(size: size * 0.24, weight: .medium))
-                    .foregroundStyle(DeckPalette.inkMuted)
-            }
-        }
-        .frame(width: size, height: size)
-    }
-}
-
 public struct ResetPipsBar: View {
     public let elapsedDays: Double?
     public let isSoon: Bool
@@ -303,47 +301,24 @@ public struct ResetPipsBar: View {
     }
 
     public var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 2.2) {
             ForEach(0..<7, id: \.self) { idx in
                 let fillFrac: Double = {
                     guard let elapsedDays else { return 0 }
                     return min(1, max(0, elapsedDays - Double(idx)))
                 }()
                 ZStack(alignment: .bottom) {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    RoundedRectangle(cornerRadius: 1.1, style: .continuous)
                         .fill(DeckPalette.track)
                     if fillFrac > 0.08 {
-                        RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        RoundedRectangle(cornerRadius: 1.1, style: .continuous)
                             .fill((isSoon || isReady) ? DeckPalette.accent : DeckPalette.inkSecondary)
-                            .frame(height: max(2, CGFloat(fillFrac) * 8.0))
+                            .frame(height: max(2.2, CGFloat(fillFrac) * 9.0))
                     }
                 }
-                .frame(width: 3.5, height: 8)
+                .frame(width: 3.6, height: 9)
             }
         }
-        .frame(height: 10)
-    }
-}
-
-public struct QuotaProgressBar: View {
-    public let remainingPercent: Double
-    public let height: CGFloat
-
-    public init(remainingPercent: Double, height: CGFloat = 4) {
-        self.remainingPercent = remainingPercent
-        self.height = height
-    }
-
-    public var body: some View {
-        GeometryReader { geo in
-            let fraction = CGFloat(min(1, max(0, remainingPercent / 100.0)))
-            ZStack(alignment: .leading) {
-                Capsule().fill(DeckPalette.track)
-                Capsule()
-                    .fill(DeckPalette.barColor(for: remainingPercent))
-                    .frame(width: max(fraction > 0 ? height : 0, geo.size.width * fraction))
-            }
-        }
-        .frame(height: height)
+        .frame(height: 11)
     }
 }

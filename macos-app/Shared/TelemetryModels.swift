@@ -332,6 +332,14 @@ public struct DesktopTelemetry: Codable, Hashable, Sendable {
         [antigravity, codex, claude]
     }
 
+    public func snapshot(for kind: ProviderKind) -> ProviderSnapshot {
+        switch kind {
+        case .antigravity: return antigravity
+        case .codex: return codex
+        case .claude: return claude
+        }
+    }
+
     public var totalTodayEstimatedUsd: Double {
         antigravity.todayUsage.estimatedApiCostUsd
             + codex.todayUsage.estimatedApiCostUsd

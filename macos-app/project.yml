@@ -11,6 +11,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: "Apple Development"
+    QUOTADECK_BUILD_NUMBER: "2"
 
 targets:
   QuotaDeck:

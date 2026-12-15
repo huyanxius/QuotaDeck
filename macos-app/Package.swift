@@ -11,7 +11,7 @@ let package = Package(
         .target(
             name: "QuotaDeckCore",
             path: ".",
-            exclude: ["App", "Widget", "Tests", "project.yml", "build", "Core/TelemetryCoordinator.swift", "Shared/DesignTokens.swift"],
+            exclude: ["App", "Widget", "Tests", "project.yml", "build", "Core/TelemetryCoordinator.swift", "Shared/DesignTokens.swift", "Shared/PixelLedDialView.swift"],
             sources: ["Shared/TelemetryModels.swift", "Shared/AppGroupStore.swift", "Core/PricingEngine.swift", "Core/AntigravityCollector.swift", "Core/CodexCollector.swift", "Core/ClaudeCollector.swift"],
             linkerSettings: [.linkedLibrary("sqlite3")]
         ),
