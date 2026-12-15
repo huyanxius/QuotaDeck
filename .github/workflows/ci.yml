@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  agy-plugin:
+    name: Antigravity Plugin Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run switcher sidecar & vault test suite
+        run: node --test agy-plugin/sidecars/switcher/test/*.test.mjs
+
+  macos-core:
+    name: macOS Core & Pricing Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift package unit tests
+        working-directory: macos-app
+        run: swift test

@@ -1,0 +1,5 @@
+.DS_Store
+node_modules/
+macos-app/.build/
+macos-app/build/
+*.xcodeproj/xcuserdata/

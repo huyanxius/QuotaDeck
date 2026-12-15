@@ -1,0 +1,53 @@
+name: QuotaDeck
+options:
+  bundleIdPrefix: dev.ianliu.quotadeck
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "Apple Development"
+
+targets:
+  QuotaDeck:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+      - path: Shared
+      - path: Core
+    info:
+      path: App/Info.plist
+    entitlements:
+      path: App/QuotaDeck.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ianliu.quotadeck
+        PRODUCT_NAME: QuotaDeck
+        OTHER_LDFLAGS: "-lsqlite3"
+        SWIFT_STRICT_CONCURRENCY: minimal
+    dependencies:
+      - target: QuotaDeckWidget
+        embed: true
+        codeSign: true
+
+  QuotaDeckWidget:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Widget
+      - path: Shared
+    info:
+      path: Widget/Info.plist
+    entitlements:
+      path: Widget/QuotaDeckWidget.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ianliu.quotadeck.widget
+        PRODUCT_NAME: QuotaDeckWidget
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
+        SWIFT_STRICT_CONCURRENCY: minimal

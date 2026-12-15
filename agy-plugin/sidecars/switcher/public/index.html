@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quota Deck</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/ring-stage.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="deck-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="stage-theme-btn" type="button" class="toggle" aria-pressed="false" aria-label="切换白天与夜里舞台">
+          <span class="toggle-track" aria-hidden="true"><span class="toggle-dot"></span></span>
+          <span class="swap"><span class="swap-a">白天</span><span class="swap-b">夜里</span></span>
+        </button>
+        <span id="ls-status-text" class="conn-text hidden"></span>
+      </div>
+      <nav class="topbar-nav" aria-label="面板操作">
+        <button id="refresh-btn" type="button" class="text-action">刷新</button>
+        <button id="toggle-reveal-btn" type="button" class="text-action" aria-pressed="false">邮箱</button>
+        <button id="open-settings-btn" type="button" class="text-action" aria-expanded="false">设置</button>
+      </nav>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <main class="deck-main">
+      <section id="unsaved-strip" class="unsaved-strip hidden" aria-label="保存当前账号">
+        <p id="unsaved-desc" class="unsaved-desc"></p>
+        <form id="capture-form" class="capture-form hidden" autocomplete="off">
+          <input
+            id="capture-label"
+            type="text"
+            maxlength="40"
+            placeholder="备注名（如 主号 / 20X）"
+            aria-label="账号备注名"
+            autocomplete="off"
+          >
+          <button id="capture-btn" type="submit" class="btn btn-primary btn-sm">保存</button>
+        </form>
+      </section>
+
+      <section id="hero-section" class="stage-hero" aria-label="像素圆环配额舞台">
+        <div
+          id="ring-stage-host"
+          class="ring-stage-host"
+          role="button"
+          tabindex="0"
+          title="点击切换 Gemini / 3P 配额显示"
+          aria-label="配额像素圆环，点击切换 Gemini 或 3P 模型分组"
+        >
+          <canvas id="ring-stage-canvas" class="ring-stage-canvas"></canvas>
+        </div>
+
+        <div class="stage-placard">
+          <div class="placard-title-row">
+            <h2 id="hero-name" class="hero-name">读取中</h2>
+            <span id="hero-tier" class="tier-text"></span>
+            <span id="hero-source" class="source-tag"></span>
+          </div>
+
+          <p id="stage-reset-line" class="placard-reset-line" aria-live="polite">
+            <span id="stage-weekly-text" class="placard-weekly">--</span>
+            <span class="placard-sep" aria-hidden="true">·</span>
+            <span id="stage-5h-text" class="placard-5h">--</span>
+          </p>
+
+          <div class="placard-controls">
+            <div class="model-switch" role="tablist" aria-label="模型分组">
+              <button type="button" class="model-tab active" data-model="gemini" role="tab" aria-selected="true">Gemini</button>
+              <span class="model-slash" aria-hidden="true">/</span>
+              <button type="button" class="model-tab" data-model="3p" role="tab" aria-selected="false">3P</button>
+            </div>
+            <div class="placard-actions">
+              <button id="smart-switch-btn" type="button" class="btn btn-hairline" disabled>按余量切换</button>
+              <button id="add-account-btn" type="button" class="text-action">添加</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="accounts-section" aria-label="全部账号">
+        <div class="table-head">
+          <span class="col-name">账号 <span id="accounts-count" class="count-num">0</span></span>
+          <button type="button" class="col-sort sort-tab active" data-sort="quota" aria-pressed="true">周余量</button>
+          <button type="button" class="col-sort sort-tab" data-sort="reset" aria-pressed="false">周重置</button>
+        </div>
+
+        <ul id="accounts-list" class="accounts-list"></ul>
+      </section>
+    </main>
+
+    <footer class="deck-footer">
+      <button id="quick-auto-switch" type="button" class="toggle" aria-pressed="false" title="额度触底时允许 Agent 自动切号">
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-dot"></span></span>
+        <span class="toggle-label">自动切号</span>
+      </button>
+      <div class="footer-meta">
+        <span id="pool-summary" class="pool-summary"></span>
+        <span id="footer-version" class="footer-version"></span>
+      </div>
+    </footer>
+
+    <aside id="settings-drawer" class="settings-drawer hidden" aria-label="切号与提醒设置">
+      <div class="drawer-head">
+        <h2 class="drawer-title">切号与提醒设置</h2>
+        <button id="close-settings-btn" type="button" class="text-action">关闭</button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="setting-group">
+          <h3 class="group-title">自动化切号</h3>
+          <label class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-name">允许 Agent 自主切号</span>
+              <span class="setting-hint">达到低额硬阈值后允许自动触发切号并重启窗口</span>
+            </div>
+            <input id="setting-auto-switch" type="checkbox" class="toggle-input">
+          </label>
+          <label class="setting-row" id="setting-auto-resume-row">
+            <div class="setting-copy">
+              <span class="setting-name">切号后自动续聊</span>
+              <span class="setting-hint">重启验证切号成功后自动唤醒当前对话继续任务</span>
+            </div>
+            <input id="setting-auto-resume" type="checkbox" class="toggle-input">
+          </label>
+          <label class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-name">低额度提醒</span>
+              <span class="setting-hint">在对话前检查剩余额度并提示准备切号</span>
+            </div>
+            <input id="setting-alert-enabled" type="checkbox" class="toggle-input">
+          </label>
+        </div>
+
+        <div class="setting-group">
+          <h3 class="group-title">监控口径与阈值</h3>
+          <div class="setting-row setting-row-stack">
+            <div class="setting-line">
+              <span class="setting-name">低额度触发阈值</span>
+              <span id="setting-threshold-val" class="setting-value">10%</span>
+            </div>
+            <input id="setting-threshold" type="range" min="1" max="50" step="1" value="10" class="range-input">
+          </div>
+          <label class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-name">监控 5 小时窗口</span>
+            </div>
+            <input id="setting-watch-5h" type="checkbox" class="toggle-input">
+          </label>
+          <label class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-name">监控周额度窗口</span>
+            </div>
+            <input id="setting-watch-weekly" type="checkbox" class="toggle-input">
+          </label>
+          <label class="setting-row" id="setting-dynamic-row">
+            <div class="setting-copy">
+              <span class="setting-name">动态阈值区间</span>
+              <span class="setting-hint">在阈值附近做小幅浮动，避免每次固定点位切换</span>
+            </div>
+            <input id="setting-dynamic-threshold" type="checkbox" class="toggle-input">
+          </label>
+        </div>
+
+        <div class="setting-group">
+          <h3 class="group-title">重启行为</h3>
+          <label class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-name">重启自然停顿</span>
+              <span class="setting-hint">关闭应用后停顿 3–8 秒再重新拉起</span>
+            </div>
+            <input id="setting-natural-pause" type="checkbox" class="toggle-input">
+          </label>
+          <label class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-name">同步上次登录邮箱</span>
+              <span class="setting-hint">写入 app_storage 减少重开后引导弹窗</span>
+            </div>
+            <input id="setting-skip-onboarding" type="checkbox" class="toggle-input">
+          </label>
+          <div class="setting-row setting-row-stack">
+            <div class="setting-line">
+              <span class="setting-name">切号前等待时间</span>
+              <span id="setting-delay-val" class="setting-value">3 秒</span>
+            </div>
+            <input id="setting-delay" type="range" min="1" max="10" step="1" value="3" class="range-input">
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="group-head">
+            <h3 class="group-title">最近切号日志</h3>
+          </div>
+          <pre id="switch-logs" class="logs-box">暂无切号记录</pre>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <dialog id="confirm-dialog" class="modal-dialog">
+    <form method="dialog" class="modal-box">
+      <h3 id="confirm-title" class="modal-title"></h3>
+      <p id="confirm-message" class="modal-message"></p>
+      <div id="confirm-detail" class="modal-detail hidden"></div>
+      <div class="modal-actions">
+        <button id="confirm-cancel-btn" type="button" class="btn btn-text">取消</button>
+        <button id="confirm-ok-btn" type="button" class="btn btn-primary">确认</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="rename-dialog" class="modal-dialog">
+    <form id="rename-form" class="modal-box" autocomplete="off">
+      <h3 class="modal-title">重命名账号</h3>
+      <p id="rename-sub" class="modal-message"></p>
+      <input id="rename-input" type="text" maxlength="40" placeholder="输入新的备注名" class="modal-input" autocomplete="off">
+      <div class="modal-actions">
+        <button id="rename-cancel-btn" type="button" class="btn btn-text">取消</button>
+        <button id="rename-save-btn" type="submit" class="btn btn-primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
