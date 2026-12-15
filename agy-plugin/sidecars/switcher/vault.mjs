@@ -735,6 +735,50 @@ export function syncActiveAccountTier(paths, { email, tierName, env = process.en
   return true;
 }
 
+// Keeps an already-saved account's stored token in sync when the user re-signs in
+// or Antigravity upgrades that account between legacy and unified OAuth sessions.
+export function syncActiveAccountCredential(paths, { email, rawJson, env = process.env } = {}) {
+  const normEmail = normalizeEmail(email);
+  if (!normEmail || typeof rawJson !== 'string' || !rawJson.trim() || !assertNotSymlink(paths.vaultPath)) {
+    return false;
+  }
+  let liveParsed;
+  try {
+    liveParsed = parseAndValidateTokenRaw(rawJson, { fallbackEmail: normEmail });
+  } catch {
+    return false;
+  }
+  if (!liveParsed.email || liveParsed.email !== normEmail) {
+    return false;
+  }
+  const vault = loadVault(paths, env);
+  const existing = vault.accounts.find((a) => a.email === normEmail);
+  if (!existing) {
+    return false;
+  }
+
+  let storedObj = null;
+  let liveObj = null;
+  try {
+    storedObj = JSON.parse(existing.tokenRaw || '{}');
+    liveObj = JSON.parse(liveParsed.rawJson);
+  } catch {
+    storedObj = null;
+  }
+  const storedUnified = Boolean(storedObj && storedObj.unified === true);
+  const liveUnified = Boolean(liveObj && liveObj.unified === true);
+  const storedRefresh = String(storedObj?.token?.refresh_token || storedObj?.refresh_token || '');
+  const liveRefresh = String(liveObj?.token?.refresh_token || liveObj?.refresh_token || '');
+
+  if (storedUnified === liveUnified && storedRefresh === liveRefresh) {
+    return false;
+  }
+  existing.tokenRaw = liveParsed.rawJson;
+  existing.updatedAt = new Date().toISOString();
+  saveVault(paths, vault, env);
+  return true;
+}
+
 export function updateAccountSyncFields(paths, updates = [], env = process.env) {
   if (!Array.isArray(updates) || updates.length === 0 || !assertNotSymlink(paths.vaultPath)) {
     return 0;

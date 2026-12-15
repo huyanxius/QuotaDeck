@@ -840,7 +840,7 @@ function applyJobCredentials(paths, job, validatedTokenRaw, targetMasked, effect
     const caches = !dryRun ? cleanStaleSessionCaches(paths, effectiveEnv, runtime) : { removed: [] };
     logBestEffort(
       paths,
-      `TOKEN_WRITTEN target=${targetMasked} store=${written.target} keyringCleared=${written.keyringCleared ? 1 : 0} unified=${written.unified ? 1 : 0} verified=${written.verified ? 1 : 0} cachesCleared=${caches.removed.length}${dryRun ? ' DRY_RUN' : ''}`
+      `TOKEN_WRITTEN target=${targetMasked} store=${written.target} keyringCleared=${written.keyringCleared ? 1 : 0} unified=${written.unified ? 1 : 0} verified=${written.verified ? 1 : 0} markerWritten=${written.unifiedMarkerWritten ? 1 : 0} markerRemoved=${written.unifiedMarkerRemoved ? 1 : 0} cachesCleared=${caches.removed.length}${dryRun ? ' DRY_RUN' : ''}`
     );
     if (job.syncOnboarding !== true) logBestEffort(paths, 'ONBOARDING_SYNC skipped=disabled');
     else if (!dryRun) {

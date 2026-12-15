@@ -39,6 +39,7 @@ import {
   resolvePaths,
   sanitizeActiveState,
   SWITCH_JOB_LOCK_TTL_MS,
+  syncActiveAccountCredential,
   syncActiveAccountTier,
 } from './vault.mjs';
 import {
@@ -70,6 +71,8 @@ const ERROR_MESSAGES = Object.freeze({
   UNIFIED_CREDENTIAL_UNAVAILABLE: '检测到 Antigravity 统一会话标记，但钥匙串中缺少 antigravity-unified 凭证。请先在 Antigravity 内重新登录一次以重建统一会话。',
   UNSUPPORTED_UNIFIED_CREDENTIAL: '当前钥匙串中的 antigravity-unified 凭证结构不受支持，已中止切换以避免损坏登录态。',
   UNIFIED_CREDENTIAL_VERIFY_FAILED: '写入统一会话凭证后回读校验不一致，已中止切换。',
+  LEGACY_CREDENTIAL_VERIFY_FAILED: '写入标准会话凭证后回读校验不一致，已中止切换。',
+  LEGACY_TOKEN_FOR_UNIFIED_SLOT: '旧版会话凭证无法写入统一会话槽位，已中止切换以避免损坏登录态。',
   WINDOWS_KEYRING_READ_BLOCKED: '未能读取 Windows 凭据管理器中的当前登录态（可能被安全软件拦截），请放行读取或安装 Python 后重试。',
   INVALID_ACCOUNT_ID: '账号标识无效。',
   ACCOUNT_NOT_FOUND: '未找到对应的已保存账号，请刷新列表。',
@@ -313,6 +316,13 @@ export async function createApp(options = {}) {
         syncActiveAccountTier(paths, { email: lsUser.email, tierName: activeTierName, env });
       } catch {
         // Best-effort tier persistence; do not fail state read
+      }
+    }
+    if (lsUser.lsConnected && active.valid && active.rawJson && active.email && active.email === effectiveActiveEmail) {
+      try {
+        syncActiveAccountCredential(paths, { email: active.email, rawJson: active.rawJson, env });
+      } catch {
+        // Best-effort credential refresh; do not fail state read
       }
     }
     const accounts = listPublicAccounts(paths, effectiveActiveEmail, { revealEmails, activeTierName, env });

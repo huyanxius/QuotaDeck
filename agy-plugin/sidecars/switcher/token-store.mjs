@@ -282,6 +282,88 @@ function parseSafeJsonObject(raw) {
   return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
 }
 
+export function isUnifiedTokenPayload(rawJson) {
+  try {
+    const parsed = parseSafeJsonObject(String(rawJson || '').trim());
+    return Boolean(parsed && parsed.unified === true);
+  } catch {
+    return false;
+  }
+}
+
+// Formats a unified credential payload for Antigravity's antigravity-unified slot.
+// Refuses legacy (non-unified) tokens so we never mix OAuth clients across slots.
+export function prepareUnifiedTokenPayload(
+  targetTokenRawJson,
+  { existingRawText = '', targetEmail = '', base64Wrapped = null } = {}
+) {
+  let targetObj;
+  try {
+    targetObj = parseSafeJsonObject(String(targetTokenRawJson || '').trim());
+  } catch {
+    throw new Error('INVALID_CREDENTIAL');
+  }
+  if (!targetObj) throw new Error('INVALID_CREDENTIAL');
+  if (targetObj.unified !== true) {
+    throw new Error('LEGACY_TOKEN_FOR_UNIFIED_SLOT');
+  }
+  const srcToken =
+    targetObj.token && typeof targetObj.token === 'object' && !Array.isArray(targetObj.token)
+      ? targetObj.token
+      : targetObj;
+  const refreshToken = typeof srcToken.refresh_token === 'string' ? srcToken.refresh_token.trim() : '';
+  if (!refreshToken) throw new Error('INVALID_CREDENTIAL');
+
+  const outObj = {
+    ...targetObj,
+    token: {
+      ...(targetObj.token && typeof targetObj.token === 'object' && !Array.isArray(targetObj.token)
+        ? targetObj.token
+        : {}),
+      access_token: typeof srcToken.access_token === 'string' ? srcToken.access_token : '',
+      token_type: typeof srcToken.token_type === 'string' && srcToken.token_type ? srcToken.token_type : 'Bearer',
+      refresh_token: refreshToken,
+      expiry:
+        typeof srcToken.expiry === 'string' && srcToken.expiry.trim()
+          ? srcToken.expiry.trim()
+          : new Date(Date.now() + 3600_000).toISOString(),
+    },
+    auth_method: typeof targetObj.auth_method === 'string' && targetObj.auth_method ? targetObj.auth_method : 'consumer',
+    unified: true,
+  };
+
+  const resolvedEmail = String(targetEmail || targetObj.id_token_email || targetObj.email || '').trim().toLowerCase();
+  if (resolvedEmail) {
+    outObj.id_token_email = resolvedEmail;
+  }
+
+  const targetIdToken =
+    typeof targetObj.id_token === 'string' && targetObj.id_token.trim()
+      ? targetObj.id_token.trim()
+      : typeof srcToken.id_token === 'string' && srcToken.id_token.trim()
+        ? srcToken.id_token.trim()
+        : '';
+  if (targetIdToken) {
+    outObj.id_token = targetIdToken;
+  } else {
+    delete outObj.id_token;
+  }
+
+  const inspectedExisting = existingRawText ? inspectMacKeychainRaw(existingRawText) : null;
+  const wrapBase64 =
+    typeof base64Wrapped === 'boolean'
+      ? base64Wrapped
+      : inspectedExisting?.decodedJson
+        ? inspectedExisting.base64Wrapped
+        : true;
+  const decodedJson = JSON.stringify(outObj);
+  return {
+    secretToWrite: encodeMacKeychainSecret(decodedJson, { base64Wrapped: wrapBase64 }),
+    decodedJson,
+    base64Wrapped: wrapBase64,
+  };
+}
+
 // Preserves client-owned fields and go-keyring-base64 encoding when updating unified credentials.
 export function mergeUnifiedTokenPayload(existingRawText, targetTokenRawJson, { targetEmail = '' } = {}) {
   const inspected = inspectMacKeychainRaw(existingRawText);
@@ -303,6 +385,9 @@ export function mergeUnifiedTokenPayload(existingRawText, targetTokenRawJson, { 
     throw new Error('INVALID_CREDENTIAL');
   }
   if (!targetObj) throw new Error('INVALID_CREDENTIAL');
+  if (targetObj.unified !== true) {
+    throw new Error('LEGACY_TOKEN_FOR_UNIFIED_SLOT');
+  }
   const srcToken =
     targetObj.token && typeof targetObj.token === 'object' && !Array.isArray(targetObj.token)
       ? targetObj.token
@@ -317,10 +402,15 @@ export function mergeUnifiedTokenPayload(existingRawText, targetTokenRawJson, { 
     typeof srcToken.expiry === 'string' && srcToken.expiry.trim()
       ? srcToken.expiry.trim()
       : new Date(Date.now() + 3600_000).toISOString();
-  existingObj.token.expires_in =
-    typeof srcToken.expires_in === 'number' && Number.isFinite(srcToken.expires_in) && srcToken.expires_in > 0
-      ? Math.round(srcToken.expires_in)
-      : 3599;
+  if (typeof srcToken.expires_in === 'number' && Number.isFinite(srcToken.expires_in) && srcToken.expires_in > 0) {
+    existingObj.token.expires_in = Math.round(srcToken.expires_in);
+  } else {
+    delete existingObj.token.expires_in;
+  }
+
+  if (typeof targetObj.writer_id === 'string' && targetObj.writer_id.trim()) {
+    existingObj.writer_id = targetObj.writer_id.trim();
+  }
 
   const resolvedEmail = String(targetEmail || targetObj.id_token_email || targetObj.email || '').trim().toLowerCase();
   if (resolvedEmail) {
@@ -353,6 +443,28 @@ export function isUnifiedSessionMarkerPresent(paths) {
     return assertNotSymlink(paths.unifiedSessionPath);
   } catch {
     return false;
+  }
+}
+
+function writeUnifiedSessionMarker(markerPath) {
+  assertNotSymlink(markerPath);
+  const parent = dirname(markerPath);
+  if (!existsSync(parent)) {
+    mkdirSync(parent, { recursive: true });
+  }
+  const tmpPath = assertInsideDir(parent, join(parent, `.tmp-${randomUUID()}`));
+  try {
+    writeFileSync(tmpPath, '', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    safeChmod(tmpPath, 0o600);
+    renameSync(tmpPath, markerPath);
+    safeChmod(markerPath, 0o600);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error on failed marker write
+    }
+    throw err;
   }
 }
 
@@ -404,7 +516,11 @@ function createOsKeyringBackend(runtime) {
         return decodeMacKeychainSecret(readRawForAccount(KEYRING_USER));
       },
       write(secret) {
-        writeRawForAccount(secret, KEYRING_USER);
+        const text = String(secret || '').trim();
+        const encoded = text.startsWith(GO_KEYRING_B64_PREFIX)
+          ? text
+          : encodeMacKeychainSecret(text, { base64Wrapped: true });
+        writeRawForAccount(encoded, KEYRING_USER);
       },
       remove() {
         return removeForAccount(KEYRING_USER);
@@ -460,7 +576,8 @@ export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
   const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime) : null);
 
   if (useKeyring && backend) {
-    if (runtime === 'darwin' && typeof backend.readUnified === 'function') {
+    const readUnifiedSlot = () => {
+      if (runtime !== 'darwin' || typeof backend.readUnified !== 'function') return null;
       try {
         const unifiedVal = backend.readUnified();
         const decodedUnified = decodeMacKeychainSecret(unifiedVal).trim();
@@ -473,19 +590,30 @@ export function readActiveTokenRaw(paths, env = process.env, opts = {}) {
       } catch {
         // Unified lookup unavailable -> fall back to legacy keyring and file storage
       }
-    }
-    try {
-      const val = backend.read();
-      const raw = typeof val === 'string' ? val.trim() : '';
-      if (raw) {
-        if (Buffer.byteLength(raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
-          return { present: true, raw: '', source: 'keyring', oversize: true };
+      return null;
+    };
+    const readLegacySlot = () => {
+      try {
+        const val = backend.read();
+        const raw = typeof val === 'string' ? decodeMacKeychainSecret(val).trim() : '';
+        if (raw) {
+          if (Buffer.byteLength(raw, 'utf8') > MAX_CREDENTIAL_BYTES) {
+            return { present: true, raw: '', source: 'keyring', oversize: true };
+          }
+          return { present: true, raw, source: 'keyring' };
         }
-        return { present: true, raw, source: 'keyring' };
+      } catch {
+        // Keyring unavailable or errored -> fall back to file storage
       }
-    } catch {
-      // Keyring unavailable or errored -> fall back to file storage
-    }
+      return null;
+    };
+
+    // Match Antigravity's slottedTokenStorage.active(): unified marker selects slot priority.
+    const preferUnified = runtime === 'darwin' && isUnifiedSessionMarkerPresent(paths);
+    const first = preferUnified ? readUnifiedSlot() : readLegacySlot();
+    if (first) return first;
+    const second = preferUnified ? readLegacySlot() : readUnifiedSlot();
+    if (second) return second;
   }
 
   if (assertNotSymlink(paths.tokenPath)) {
@@ -525,25 +653,33 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
   const backend = opts.keyringBackend || (useKeyring ? createOsKeyringBackend(runtime) : null);
 
   if (useKeyring && backend) {
-    if (runtime === 'darwin' && typeof backend.readUnified === 'function' && typeof backend.writeUnified === 'function') {
-      const markerPresent = isUnifiedSessionMarkerPresent(paths);
-      let existingUnified = '';
-      let unifiedReadFailed = false;
-      try {
-        existingUnified = String(backend.readUnified() || '').trim();
-      } catch {
-        unifiedReadFailed = true;
-      }
+    if (
+      runtime === 'darwin' &&
+      typeof backend.readUnified === 'function' &&
+      typeof backend.writeUnified === 'function'
+    ) {
+      const targetIsUnified = isUnifiedTokenPayload(rawJson);
 
-      if (markerPresent || existingUnified) {
-        if (unifiedReadFailed || !existingUnified) {
-          throw new Error('UNIFIED_CREDENTIAL_UNAVAILABLE');
+      if (targetIsUnified) {
+        let existingUnified = '';
+        try {
+          existingUnified = String(backend.readUnified() || '').trim();
+        } catch {
+          existingUnified = '';
         }
-        const merged = mergeUnifiedTokenPayload(existingUnified, rawJson, { targetEmail: opts.targetEmail || '' });
-        backend.writeUnified(merged.secretToWrite);
+        const prepared = prepareUnifiedTokenPayload(rawJson, {
+          existingRawText: existingUnified,
+          targetEmail: opts.targetEmail || '',
+        });
+        backend.writeUnified(prepared.secretToWrite);
         const verifyRaw = String(backend.readUnified() || '').trim();
-        if (!verifyRaw || inspectMacKeychainRaw(verifyRaw).decodedJson !== merged.decodedJson) {
+        if (!verifyRaw || inspectMacKeychainRaw(verifyRaw).decodedJson !== prepared.decodedJson) {
           throw new Error('UNIFIED_CREDENTIAL_VERIFY_FAILED');
+        }
+        let unifiedMarkerWritten = false;
+        if (paths?.unifiedSessionPath && !isUnifiedSessionMarkerPresent(paths)) {
+          writeUnifiedSessionMarker(paths.unifiedSessionPath);
+          unifiedMarkerWritten = true;
         }
         let keyringCleared = false;
         try {
@@ -558,8 +694,52 @@ export function writeActiveTokenRaw(paths, rawJson, env = process.env, opts = {}
         } catch {
           // Ignore stale file cleanup failure after verified unified write
         }
-        return { target: 'keyring-unified', keyringCleared, unified: true, verified: true };
+        return {
+          target: 'keyring-unified',
+          keyringCleared,
+          unified: true,
+          verified: true,
+          unifiedMarkerWritten,
+        };
       }
+
+      // Target is a legacy (pre-unified) OAuth token: mirror Antigravity's slottedTokenStorage
+      // by writing to the legacy slot and clearing the unified slot + session marker so
+      // language_server refreshes it with the legacy OAuth client instead of UnifiedOAuthConfig.
+      const legacyTrimmed = String(rawJson || '').trim();
+      backend.write(legacyTrimmed);
+      const verifyLegacyRaw = decodeMacKeychainSecret(backend.read()).trim();
+      if (!verifyLegacyRaw || verifyLegacyRaw !== legacyTrimmed) {
+        throw new Error('LEGACY_CREDENTIAL_VERIFY_FAILED');
+      }
+      let unifiedRemoved = false;
+      if (typeof backend.removeUnified === 'function') {
+        try {
+          unifiedRemoved = Boolean(backend.removeUnified());
+        } catch {
+          unifiedRemoved = false;
+        }
+      }
+      let unifiedMarkerRemoved = false;
+      if (paths?.unifiedSessionPath && assertNotSymlink(paths.unifiedSessionPath)) {
+        unlinkSync(paths.unifiedSessionPath);
+        unifiedMarkerRemoved = true;
+      }
+      try {
+        if (assertNotSymlink(paths.tokenPath)) {
+          unlinkSync(paths.tokenPath);
+        }
+      } catch {
+        // Ignore stale file cleanup failure after verified legacy write
+      }
+      return {
+        target: 'keyring',
+        keyringCleared: unifiedRemoved,
+        unified: false,
+        unifiedRemoved,
+        unifiedMarkerRemoved,
+        verified: true,
+      };
     }
 
     try {

@@ -8,7 +8,9 @@ import { cleanStaleSessionCaches } from '../platform.mjs';
 import {
   KEYRING_USER_UNIFIED,
   inspectMacKeychainRaw,
+  isUnifiedTokenPayload,
   mergeUnifiedTokenPayload,
+  prepareUnifiedTokenPayload,
   readActiveTokenRaw,
   removeActiveTokenRaw,
   writeActiveTokenRaw,
@@ -16,8 +18,10 @@ import {
 import {
   captureCurrentAccount,
   inheritLegacyVaultIfNeeded,
+  loadVault,
   parseAndValidateTokenRaw,
   resolvePaths,
+  syncActiveAccountCredential,
 } from '../vault.mjs';
 import { upsertQuotaSnapshot } from '../quota-snapshots.mjs';
 
@@ -62,7 +66,7 @@ function makeFakeBackend({ legacy = '', unified = '', failVerify = false } = {})
   };
 }
 
-test('mergeUnifiedTokenPayload preserves client metadata, base64 wrapper, and clears stale id_token', () => {
+test('prepareUnifiedTokenPayload & mergeUnifiedTokenPayload reject legacy tokens and preserve unified metadata', () => {
   assert.equal(KEYRING_USER_UNIFIED, 'antigravity-unified');
   const existingJson = JSON.stringify({
     token: {
@@ -74,13 +78,36 @@ test('mergeUnifiedTokenPayload preserves client metadata, base64 wrapper, and cl
     },
     auth_method: 'consumer',
     unified: true,
-    writer_id: 'agy-desktop-2.40',
+    writer_id: 'agy-desktop-old',
     id_token_email: 'old@example.com',
     id_token: 'stale-jwt-header.payload.sig',
     client_state: { version: 2, surfaces: ['desktop', 'cli'] },
   });
   const wrapped = `go-keyring-base64:${Buffer.from(existingJson, 'utf8').toString('base64')}`;
-  const targetJson = JSON.stringify({
+
+  // Legacy (non-unified) tokens MUST be rejected from unified helpers to prevent OAuth client mismatch.
+  const legacyTargetJson = JSON.stringify({
+    token: {
+      access_token: 'legacy-access',
+      refresh_token: 'legacy-refresh-token-987654',
+      token_type: 'Bearer',
+      expiry: '2026-12-12T18:00:00.000Z',
+    },
+    auth_method: 'consumer',
+    id_token_email: 'legacy@example.com',
+  });
+  assert.equal(isUnifiedTokenPayload(legacyTargetJson), false);
+  assert.throws(
+    () => mergeUnifiedTokenPayload(wrapped, legacyTargetJson, { targetEmail: 'legacy@example.com' }),
+    /LEGACY_TOKEN_FOR_UNIFIED_SLOT/
+  );
+  assert.throws(
+    () => prepareUnifiedTokenPayload(legacyTargetJson, { targetEmail: 'legacy@example.com' }),
+    /LEGACY_TOKEN_FOR_UNIFIED_SLOT/
+  );
+
+  // Unified target tokens preserve their own unified metadata & base64 wrapper.
+  const unifiedTargetJson = JSON.stringify({
     token: {
       access_token: 'new-access',
       refresh_token: 'new-refresh-token-987654',
@@ -88,28 +115,33 @@ test('mergeUnifiedTokenPayload preserves client metadata, base64 wrapper, and cl
       expiry: '2026-12-15T18:00:00.000Z',
     },
     auth_method: 'consumer',
+    unified: true,
+    writer_id: 'agy-desktop-new',
     id_token_email: 'new@example.com',
   });
+  assert.equal(isUnifiedTokenPayload(unifiedTargetJson), true);
 
-  const merged = mergeUnifiedTokenPayload(wrapped, targetJson, { targetEmail: 'new@example.com' });
+  const prepared = prepareUnifiedTokenPayload(unifiedTargetJson, { targetEmail: 'new@example.com' });
+  assert.ok(prepared.base64Wrapped);
+  assert.ok(prepared.secretToWrite.startsWith('go-keyring-base64:'));
+  const preparedDecoded = JSON.parse(inspectMacKeychainRaw(prepared.secretToWrite).decodedJson);
+  assert.equal(preparedDecoded.token.access_token, 'new-access');
+  assert.equal(preparedDecoded.token.refresh_token, 'new-refresh-token-987654');
+  assert.equal(preparedDecoded.unified, true);
+  assert.equal(preparedDecoded.writer_id, 'agy-desktop-new');
+  assert.equal(preparedDecoded.id_token_email, 'new@example.com');
+  assert.equal(Object.hasOwn(preparedDecoded, 'id_token'), false);
+
+  const merged = mergeUnifiedTokenPayload(wrapped, unifiedTargetJson, { targetEmail: 'new@example.com' });
   assert.ok(merged.base64Wrapped);
-  assert.ok(merged.secretToWrite.startsWith('go-keyring-base64:'));
-
   const decoded = JSON.parse(inspectMacKeychainRaw(merged.secretToWrite).decodedJson);
-  assert.equal(decoded.token.access_token, 'new-access');
   assert.equal(decoded.token.refresh_token, 'new-refresh-token-987654');
-  assert.equal(decoded.token.expiry, '2026-12-15T18:00:00.000Z');
-  assert.equal(decoded.token.expires_in, 3599);
-  assert.deepEqual(decoded.token.extra_token_meta, { scope: 'consumer', flags: [1, 2] });
-  assert.equal(decoded.auth_method, 'consumer');
-  assert.equal(decoded.unified, true);
-  assert.equal(decoded.writer_id, 'agy-desktop-2.40');
-  assert.deepEqual(decoded.client_state, { version: 2, surfaces: ['desktop', 'cli'] });
+  assert.equal(decoded.writer_id, 'agy-desktop-new');
   assert.equal(decoded.id_token_email, 'new@example.com');
   assert.equal(Object.hasOwn(decoded, 'id_token'), false);
 });
 
-test('darwin unified keyring read, in-place write with verify, fail-closed, and full removal', () => {
+test('darwin slotted keyring handles full 2x2 unified/legacy switching, marker sync, read priority, and removal', () => {
   const root = makeTempDir();
   try {
     const geminiDir = join(root, '.gemini');
@@ -122,33 +154,11 @@ test('darwin unified keyring read, in-place write with verify, fail-closed, and 
       useKeyring: true,
     };
 
-    // Fail-closed when marker exists but unified keychain entry is missing.
-    const emptyBackend = makeFakeBackend();
-    assert.throws(
-      () => writeActiveTokenRaw(paths, JSON.stringify({
-        token: { access_token: 'a', refresh_token: 'refresh-token-valid-1234', token_type: 'Bearer', expiry: '2026-12-16T00:00:00.000Z' },
-        auth_method: 'consumer',
-        id_token_email: 'target@example.com',
-      }), {}, { runtime: 'darwin', keyringBackend: emptyBackend, targetEmail: 'target@example.com' }),
-      /UNIFIED_CREDENTIAL_UNAVAILABLE/
-    );
-
-    // Fail-closed when unified entry is malformed (missing token object).
-    const brokenBackend = makeFakeBackend({ unified: JSON.stringify({ foo: 'bar' }) });
-    assert.throws(
-      () => writeActiveTokenRaw(paths, JSON.stringify({
-        token: { access_token: 'a', refresh_token: 'refresh-token-valid-1234', token_type: 'Bearer', expiry: '2026-12-16T00:00:00.000Z' },
-        auth_method: 'consumer',
-        id_token_email: 'target@example.com',
-      }), {}, { runtime: 'darwin', keyringBackend: brokenBackend, targetEmail: 'target@example.com' }),
-      /UNSUPPORTED_UNIFIED_CREDENTIAL/
-    );
-
-    // Successful unified read + write + verify.
     const existingUnified = `go-keyring-base64:${Buffer.from(JSON.stringify({
       token: { access_token: 'old', refresh_token: 'old-refresh-token-1234', token_type: 'Bearer', expiry: '2026-12-15T00:00:00.000Z' },
       auth_method: 'consumer',
       unified: true,
+      writer_id: 'writer-old',
       id_token_email: 'old@example.com',
     }), 'utf8').toString('base64')}`;
     const legacyStale = JSON.stringify({
@@ -158,35 +168,75 @@ test('darwin unified keyring read, in-place write with verify, fail-closed, and 
     });
     const okBackend = makeFakeBackend({ unified: existingUnified, legacy: legacyStale });
 
-    // Read prefers unified over stale legacy.
+    // Read prefers unified when unified marker is present.
     const readRes = readActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: okBackend });
     assert.equal(readRes.present, true);
     assert.equal(readRes.source, 'keyring-unified');
     assert.equal(JSON.parse(readRes.raw).id_token_email, 'old@example.com');
 
-    // Write updates unified in-place, verifies readback, and clears stale legacy entry.
-    const writeRes = writeActiveTokenRaw(paths, JSON.stringify({
+    // 1. Unified -> Unified: writes antigravity-unified, keeps marker, clears stale legacy.
+    const unifiedTarget = JSON.stringify({
       token: { access_token: 'new-acc', refresh_token: 'new-refresh-token-9999', token_type: 'Bearer', expiry: '2026-12-16T00:00:00.000Z' },
       auth_method: 'consumer',
+      unified: true,
+      writer_id: 'writer-target',
       id_token_email: 'target@example.com',
-    }), {}, { runtime: 'darwin', keyringBackend: okBackend, targetEmail: 'target@example.com' });
+    });
+    const writeRes = writeActiveTokenRaw(paths, unifiedTarget, {}, {
+      runtime: 'darwin', keyringBackend: okBackend, targetEmail: 'target@example.com',
+    });
     assert.equal(writeRes.target, 'keyring-unified');
     assert.equal(writeRes.unified, true);
     assert.equal(writeRes.verified, true);
     assert.equal(okBackend.store.legacy, '');
+    assert.equal(existsSync(markerPath), true);
 
-    const afterRead = readActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: okBackend });
-    assert.equal(JSON.parse(afterRead.raw).id_token_email, 'target@example.com');
-    assert.equal(JSON.parse(afterRead.raw).unified, true);
+    const afterUnifiedRead = readActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: okBackend });
+    assert.equal(JSON.parse(afterUnifiedRead.raw).id_token_email, 'target@example.com');
+    assert.equal(JSON.parse(afterUnifiedRead.raw).unified, true);
+    assert.equal(JSON.parse(afterUnifiedRead.raw).writer_id, 'writer-target');
 
-    // Verification mismatch throws fail-closed error.
+    // 2. Unified -> Legacy: writes legacy slot, removes antigravity-unified AND removes unified marker.
+    const legacyTarget = JSON.stringify({
+      token: { access_token: 'leg-acc', refresh_token: 'leg-refresh-token-5555', token_type: 'Bearer', expiry: '2026-12-12T00:00:00.000Z' },
+      auth_method: 'consumer',
+      writer_id: 'writer-legacy',
+      id_token_email: 'legacy@example.com',
+    });
+    const toLegacyRes = writeActiveTokenRaw(paths, legacyTarget, {}, {
+      runtime: 'darwin', keyringBackend: okBackend, targetEmail: 'legacy@example.com',
+    });
+    assert.equal(toLegacyRes.target, 'keyring');
+    assert.equal(toLegacyRes.unified, false);
+    assert.equal(toLegacyRes.unifiedRemoved, true);
+    assert.equal(toLegacyRes.unifiedMarkerRemoved, true);
+    assert.equal(toLegacyRes.verified, true);
+    assert.equal(okBackend.store.unified, '');
+    assert.equal(existsSync(markerPath), false);
+
+    // Read prefers legacy when unified marker is absent.
+    const afterLegacyRead = readActiveTokenRaw(paths, {}, { runtime: 'darwin', keyringBackend: okBackend });
+    assert.equal(afterLegacyRead.source, 'keyring');
+    assert.equal(JSON.parse(afterLegacyRead.raw).id_token_email, 'legacy@example.com');
+    assert.equal(JSON.parse(afterLegacyRead.raw).unified, undefined);
+
+    // 3. Legacy -> Unified (when antigravity-unified & marker are absent): writes unified, recreates marker, clears legacy!
+    const backToUnifiedRes = writeActiveTokenRaw(paths, unifiedTarget, {}, {
+      runtime: 'darwin', keyringBackend: okBackend, targetEmail: 'target@example.com',
+    });
+    assert.equal(backToUnifiedRes.target, 'keyring-unified');
+    assert.equal(backToUnifiedRes.unified, true);
+    assert.equal(backToUnifiedRes.unifiedMarkerWritten, true);
+    assert.equal(backToUnifiedRes.verified, true);
+    assert.equal(okBackend.store.legacy, '');
+    assert.equal(existsSync(markerPath), true);
+
+    // Verification mismatch on unified throws fail-closed error.
     const badVerifyBackend = makeFakeBackend({ unified: existingUnified, failVerify: true });
     assert.throws(
-      () => writeActiveTokenRaw(paths, JSON.stringify({
-        token: { access_token: 'new-acc', refresh_token: 'new-refresh-token-9999', token_type: 'Bearer', expiry: '2026-12-16T00:00:00.000Z' },
-        auth_method: 'consumer',
-        id_token_email: 'target@example.com',
-      }), {}, { runtime: 'darwin', keyringBackend: badVerifyBackend, targetEmail: 'target@example.com' }),
+      () => writeActiveTokenRaw(paths, unifiedTarget, {}, {
+        runtime: 'darwin', keyringBackend: badVerifyBackend, targetEmail: 'target@example.com',
+      }),
       /UNIFIED_CREDENTIAL_VERIFY_FAILED/
     );
 
@@ -196,6 +246,44 @@ test('darwin unified keyring read, in-place write with verify, fail-closed, and 
     assert.equal(remRes.unifiedMarkerRemoved, true);
     assert.equal(existsSync(markerPath), false);
     assert.equal(okBackend.store.unified, '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('syncActiveAccountCredential upgrades stored legacy account to unified automatically', () => {
+  const root = makeTempDir();
+  try {
+    const geminiDir = join(root, '.gemini');
+    const dataDir = join(root, 'data');
+    mkdirSync(geminiDir, { recursive: true });
+    const paths = resolvePaths({}, { geminiDir, dataDir });
+
+    const legacyRaw = JSON.stringify({
+      token: { access_token: 'old', refresh_token: 'legacy-refresh-token-1111', token_type: 'Bearer', expiry: '2026-12-11T00:00:00.000Z' },
+      auth_method: 'consumer',
+      id_token_email: 'user@example.com',
+    });
+    writeFileSync(paths.tokenPath, legacyRaw, { mode: 0o600 });
+    captureCurrentAccount(paths, { label: 'Main' });
+
+    const unifiedRaw = JSON.stringify({
+      token: { access_token: 'fresh', refresh_token: 'unified-refresh-token-2222', token_type: 'Bearer', expiry: '2026-12-16T01:00:00.000Z' },
+      auth_method: 'consumer',
+      unified: true,
+      writer_id: 'writer-241',
+      id_token_email: 'user@example.com',
+    });
+    const changed = syncActiveAccountCredential(paths, { email: 'user@example.com', rawJson: unifiedRaw });
+    assert.equal(changed, true);
+
+    const vault = loadVault(paths);
+    const saved = vault.accounts.find((a) => a.email === 'user@example.com');
+    assert.equal(isUnifiedTokenPayload(saved.tokenRaw), true);
+    assert.equal(JSON.parse(saved.tokenRaw).token.refresh_token, 'unified-refresh-token-2222');
+
+    // Second call with identical credential is a no-op.
+    assert.equal(syncActiveAccountCredential(paths, { email: 'user@example.com', rawJson: unifiedRaw }), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
