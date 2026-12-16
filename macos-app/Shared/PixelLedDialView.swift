@@ -12,6 +12,7 @@ public struct PixelLedDialView: View {
     public let estimated: Bool
     public let size: CGFloat
     public let interactive: Bool
+    public let monochromeGlass: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoverOffset: CGSize = .zero
@@ -22,7 +23,8 @@ public struct PixelLedDialView: View {
         tag: String = "AGY",
         estimated: Bool = false,
         size: CGFloat = 140,
-        interactive: Bool = false
+        interactive: Bool = false,
+        monochromeGlass: Bool = false
     ) {
         self.weeklyPercent = weeklyPercent
         self.fiveHourPercent = fiveHourPercent
@@ -30,6 +32,7 @@ public struct PixelLedDialView: View {
         self.estimated = estimated
         self.size = size
         self.interactive = interactive
+        self.monochromeGlass = monochromeGlass
     }
 
     public var body: some View {
@@ -37,77 +40,113 @@ public struct PixelLedDialView: View {
         let bezelThickness = max(5.5, size * 0.066)
         let innerSize = max(40, size - bezelThickness * 2.0)
 
-        let bezelOuterGrad = LinearGradient(
-            colors: isDark
-                ? [Color(red: 0.27, green: 0.28, blue: 0.31), Color(red: 0.11, green: 0.12, blue: 0.14)]
-                : [Color(red: 0.31, green: 0.32, blue: 0.35), Color(red: 0.13, green: 0.14, blue: 0.16)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-
-        let bezelInnerRim = LinearGradient(
-            colors: [Color(white: 0.06), Color(white: 0.22)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-
         let ledImage = Self.cachedLedMatrixImage(
             weeklyPercent: weeklyPercent,
             fiveHourPercent: fiveHourPercent,
             tag: tag,
             estimated: estimated,
-            pointSize: innerSize
+            pointSize: innerSize,
+            monochromeMask: monochromeGlass
         )
 
-        let dialBody = ZStack {
-            // Grounded studio contact shadow beneath the anodized hardware puck
-            Circle()
-                .fill(Color.black.opacity(isDark ? 0.58 : 0.22))
-                .frame(width: size * 0.90, height: size * 0.90)
-                .blur(radius: size * 0.085)
-                .offset(x: -size * 0.02, y: size * 0.055)
+        let dialBody: AnyView = {
+            if monochromeGlass {
+                // macOS Tinted / Clear / Monochrome Liquid Glass widget rendering:
+                // Never draw opaque alpha=1.0 background discs (WidgetKit turns opaque fills into solid white masks).
+                // Use low-alpha glass bezel rings + an alpha-graded template LED bitmap instead.
+                return AnyView(
+                    ZStack {
+                        Circle()
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(width: size, height: size)
 
-            // Outer milled anodized titanium housing
-            Circle()
-                .fill(bezelOuterGrad)
-                .frame(width: size, height: size)
-                .overlay(
-                    Circle()
-                        .stroke(
-                            LinearGradient(
-                                colors: [Color.white.opacity(isDark ? 0.18 : 0.32), Color.black.opacity(0.45)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1.0
-                        )
+                        Circle()
+                            .stroke(Color.primary.opacity(0.28), lineWidth: max(1.4, size * 0.016))
+                            .frame(width: size - 1.5, height: size - 1.5)
+
+                        Circle()
+                            .stroke(Color.primary.opacity(0.14), lineWidth: 1.0)
+                            .frame(width: innerSize + 2, height: innerSize + 2)
+
+                        if let cgImg = ledImage {
+                            Image(decorative: cgImg, scale: 2.0)
+                                .renderingMode(.template)
+                                .resizable()
+                                .interpolation(.high)
+                                .foregroundStyle(.primary)
+                                .frame(width: innerSize, height: innerSize)
+                        }
+                    }
+                    .frame(width: size, height: size)
                 )
-
-            // Recessed machined bezel step
-            Circle()
-                .fill(bezelInnerRim)
-                .frame(width: size - bezelThickness * 1.12, height: size - bezelThickness * 1.12)
-
-            // Deep obsidian LED faceplate + crisp rasterized 64x64 dot matrix
-            ZStack {
-                Circle()
-                    .fill(Color(red: 0.032, green: 0.036, blue: 0.044))
-
-                if let cgImg = ledImage {
-                    Image(decorative: cgImg, scale: 2.0)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: innerSize, height: innerSize)
-                }
-
-                // Inner dark vignette rim so the LED board sits physically recessed
-                Circle()
-                    .stroke(Color.black.opacity(0.72), lineWidth: max(1.5, size * 0.02))
             }
-            .frame(width: innerSize, height: innerSize)
-            .clipShape(Circle())
-        }
-        .frame(width: size, height: size)
+
+            let bezelOuterGrad = LinearGradient(
+                colors: isDark
+                    ? [Color(red: 0.27, green: 0.28, blue: 0.31), Color(red: 0.11, green: 0.12, blue: 0.14)]
+                    : [Color(red: 0.31, green: 0.32, blue: 0.35), Color(red: 0.13, green: 0.14, blue: 0.16)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            let bezelInnerRim = LinearGradient(
+                colors: [Color(white: 0.06), Color(white: 0.22)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            return AnyView(
+                ZStack {
+                    // Grounded studio contact shadow beneath the anodized hardware puck
+                    Circle()
+                        .fill(Color.black.opacity(isDark ? 0.58 : 0.22))
+                        .frame(width: size * 0.90, height: size * 0.90)
+                        .blur(radius: size * 0.085)
+                        .offset(x: -size * 0.02, y: size * 0.055)
+
+                    // Outer milled anodized titanium housing
+                    Circle()
+                        .fill(bezelOuterGrad)
+                        .frame(width: size, height: size)
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(isDark ? 0.18 : 0.32), Color.black.opacity(0.45)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.0
+                                )
+                        )
+
+                    // Recessed machined bezel step
+                    Circle()
+                        .fill(bezelInnerRim)
+                        .frame(width: size - bezelThickness * 1.12, height: size - bezelThickness * 1.12)
+
+                    // Deep obsidian LED faceplate + crisp rasterized 64x64 dot matrix
+                    ZStack {
+                        Circle()
+                            .fill(Color(red: 0.032, green: 0.036, blue: 0.044))
+
+                        if let cgImg = ledImage {
+                            Image(decorative: cgImg, scale: 2.0)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: innerSize, height: innerSize)
+                        }
+
+                        // Inner dark vignette rim so the LED board sits physically recessed
+                        Circle()
+                            .stroke(Color.black.opacity(0.72), lineWidth: max(1.5, size * 0.02))
+                    }
+                    .frame(width: innerSize, height: innerSize)
+                    .clipShape(Circle())
+                }
+                .frame(width: size, height: size)
+            )
+        }()
 
         if interactive {
             dialBody
@@ -150,13 +189,14 @@ public struct PixelLedDialView: View {
         fiveHourPercent: Double?,
         tag: String,
         estimated: Bool,
-        pointSize: CGFloat
+        pointSize: CGFloat,
+        monochromeMask: Bool
     ) -> CGImage? {
         let wBucket = weeklyPercent.map { Int(round(min(100, max(0, $0)))) } ?? -1
         let fBucket = fiveHourPercent.map { Int(round(min(100, max(0, $0)))) } ?? -1
         let cleanTag = formatLedTag(tag)
         let pxSize = max(96, min(400, Int(round(pointSize * 2.0))))
-        let key = "\(wBucket)|\(fBucket)|\(cleanTag)|\(estimated ? 1 : 0)|\(pxSize)"
+        let key = "\(wBucket)|\(fBucket)|\(cleanTag)|\(estimated ? 1 : 0)|\(pxSize)|\(monochromeMask ? 1 : 0)"
 
         if let hit = cacheLock.withLock({ imageCache[key] }) {
             return hit
@@ -167,7 +207,8 @@ public struct PixelLedDialView: View {
             fiveHourPercent: fiveHourPercent,
             cleanTag: cleanTag,
             estimated: estimated,
-            pixelSize: pxSize
+            pixelSize: pxSize,
+            monochromeMask: monochromeMask
         ) else {
             return nil
         }
@@ -186,7 +227,8 @@ public struct PixelLedDialView: View {
         fiveHourPercent: Double?,
         cleanTag: String,
         estimated: Bool,
-        pixelSize: Int
+        pixelSize: Int,
+        monochromeMask: Bool
     ) -> CGImage? {
         // 2x oversampled render -> high-quality bicubic downsample removes 100% of 64x64 grid moire
         let hiSize = min(768, max(256, pixelSize * 2))
@@ -223,6 +265,9 @@ public struct PixelLedDialView: View {
         let fiveFrac = fiveHourPercent.map { min(1.0, max(0.0, $0 / 100.0)) }
 
         let weeklyLed: RGB = {
+            if monochromeMask {
+                return RGB(r: 1.0, g: 1.0, b: 1.0, intensity: weeklyPercent == nil ? 0.22 : 1.0)
+            }
             guard let pct = weeklyPercent else {
                 return RGB(r: 0.25, g: 0.28, b: 0.34, intensity: 0.35)
             }
@@ -232,6 +277,9 @@ public struct PixelLedDialView: View {
         }()
 
         let fiveLed: RGB = {
+            if monochromeMask {
+                return RGB(r: 1.0, g: 1.0, b: 1.0, intensity: fiveHourPercent == nil ? 0.16 : 0.66)
+            }
             guard let pct = fiveHourPercent else {
                 return RGB(r: 0.25, g: 0.28, b: 0.34, intensity: 0.3)
             }
@@ -240,7 +288,12 @@ public struct PixelLedDialView: View {
             return RGB(r: 0.85, g: 0.89, b: 0.96, intensity: 0.86)
         }()
 
-        let trackDot = RGB(r: 0.14, g: 0.16, b: 0.20, intensity: 0.45)
+        let trackDot = monochromeMask
+            ? RGB(r: 1.0, g: 1.0, b: 1.0, intensity: 0.20)
+            : RGB(r: 0.14, g: 0.16, b: 0.20, intensity: 0.45)
+        let innerTrackDot = monochromeMask
+            ? RGB(r: 1.0, g: 1.0, b: 1.0, intensity: 0.14)
+            : RGB(r: 0.12, g: 0.14, b: 0.18, intensity: 0.36)
 
         for y in 0..<N {
             for x in 0..<N {
@@ -264,7 +317,7 @@ public struct PixelLedDialView: View {
                         if ff > 0 && normAngle <= ff {
                             pixels[y * N + x] = fiveLed
                         } else {
-                            pixels[y * N + x] = RGB(r: 0.12, g: 0.14, b: 0.18, intensity: 0.36)
+                            pixels[y * N + x] = innerTrackDot
                         }
                     }
                 }
@@ -278,10 +331,14 @@ public struct PixelLedDialView: View {
         }()
         let useCompact = valueStr.count >= 4
         let mainInk = RGB(r: 0.95, g: 0.97, b: 1.00, intensity: 1.0)
-        let subInk = estimated
-            ? RGB(r: 0.45, g: 0.69, b: 1.00, intensity: 0.95)
-            : RGB(r: 0.62, g: 0.67, b: 0.74, intensity: 0.85)
-        let wkInk = RGB(r: 0.62, g: 0.67, b: 0.74, intensity: 0.80)
+        let subInk = monochromeMask
+            ? RGB(r: 1.0, g: 1.0, b: 1.0, intensity: 0.58)
+            : (estimated
+                ? RGB(r: 0.45, g: 0.69, b: 1.00, intensity: 0.95)
+                : RGB(r: 0.62, g: 0.67, b: 0.74, intensity: 0.85))
+        let wkInk = monochromeMask
+            ? RGB(r: 1.0, g: 1.0, b: 1.0, intensity: 0.52)
+            : RGB(r: 0.62, g: 0.67, b: 0.74, intensity: 0.80)
 
         let putPixel: (Int, Int, RGB) -> Void = { px, py, col in
             guard px >= 0 && px < N && py >= 0 && py < N else { return }
@@ -315,22 +372,28 @@ public struct PixelLedDialView: View {
                 let cellY = pad + CGFloat(y) * step
 
                 if let led = pixels[y * N + x] {
-                    if led.intensity >= 0.8 {
-                        ctx.setFillColor(red: led.r, green: led.g, blue: led.b, alpha: 0.22 * led.intensity)
-                        ctx.fillEllipse(in: CGRect(x: cellX + haloOff, y: cellY + haloOff, width: haloDia, height: haloDia))
+                    if monochromeMask {
+                        // Alpha-only template mask: intensity drives opacity directly, background stays alpha=0.
+                        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: min(1.0, max(0.12, led.intensity)))
+                        ctx.fillEllipse(in: CGRect(x: cellX + dotOffset, y: cellY + dotOffset, width: dotDiameter, height: dotDiameter))
+                    } else {
+                        if led.intensity >= 0.8 {
+                            ctx.setFillColor(red: led.r, green: led.g, blue: led.b, alpha: 0.22 * led.intensity)
+                            ctx.fillEllipse(in: CGRect(x: cellX + haloOff, y: cellY + haloOff, width: haloDia, height: haloDia))
+                        }
+                        ctx.setFillColor(red: led.r, green: led.g, blue: led.b, alpha: min(1.0, 0.35 + 0.65 * led.intensity))
+                        ctx.fillEllipse(in: CGRect(x: cellX + dotOffset, y: cellY + dotOffset, width: dotDiameter, height: dotDiameter))
+                        if led.intensity >= 0.85 {
+                            ctx.setFillColor(
+                                red: min(1.0, led.r + 0.32),
+                                green: min(1.0, led.g + 0.32),
+                                blue: min(1.0, led.b + 0.32),
+                                alpha: 0.75
+                            )
+                            ctx.fillEllipse(in: CGRect(x: cellX + coreOffset, y: cellY + coreOffset, width: coreDiameter, height: coreDiameter))
+                        }
                     }
-                    ctx.setFillColor(red: led.r, green: led.g, blue: led.b, alpha: min(1.0, 0.35 + 0.65 * led.intensity))
-                    ctx.fillEllipse(in: CGRect(x: cellX + dotOffset, y: cellY + dotOffset, width: dotDiameter, height: dotDiameter))
-                    if led.intensity >= 0.85 {
-                        ctx.setFillColor(
-                            red: min(1.0, led.r + 0.32),
-                            green: min(1.0, led.g + 0.32),
-                            blue: min(1.0, led.b + 0.32),
-                            alpha: 0.75
-                        )
-                        ctx.fillEllipse(in: CGRect(x: cellX + coreOffset, y: cellY + coreOffset, width: coreDiameter, height: coreDiameter))
-                    }
-                } else {
+                } else if !monochromeMask {
                     // Subtle low-contrast unlit dot floor prevents moire interference at small widget sizes
                     ctx.setFillColor(red: 0.062, green: 0.069, blue: 0.082, alpha: 1.0)
                     ctx.fillEllipse(in: CGRect(x: cellX + dotOffset, y: cellY + dotOffset, width: dotDiameter, height: dotDiameter))

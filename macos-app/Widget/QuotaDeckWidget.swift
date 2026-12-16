@@ -59,9 +59,11 @@ struct QuotaDeckWidgetEntryView: View {
 
 /// Small (164x164): Signature 电子牌 as unmistakable hero object on a pure Google studio tile.
 struct SmallWidgetView: View {
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: QuotaDeckEntry
 
     var body: some View {
+        let isGlass = renderingMode != .fullColor
         let now = entry.date
         let tightest = entry.telemetry.tightestWindow(at: now)
         let focusKind = tightest?.provider ?? .antigravity
@@ -95,7 +97,8 @@ struct SmallWidgetView: View {
                 fiveHourPercent: sPct,
                 tag: focusKind.shortName,
                 estimated: isReset,
-                size: 100
+                size: 100,
+                monochromeGlass: isGlass
             )
 
             Spacer(minLength: 0)
@@ -119,9 +122,11 @@ struct SmallWidgetView: View {
 
 /// Medium (344x164): Left physical 电子牌 + Right Google Material 3 flat 3-provider telemetry.
 struct MediumWidgetView: View {
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: QuotaDeckEntry
 
     var body: some View {
+        let isGlass = renderingMode != .fullColor
         let now = entry.date
         let tightest = entry.telemetry.tightestWindow(at: now)
         let focusKind = tightest?.provider ?? .antigravity
@@ -135,7 +140,8 @@ struct MediumWidgetView: View {
                 fiveHourPercent: sPct,
                 tag: focusKind.shortName,
                 estimated: focusSnap.primaryWindow?.isProjectedReset(at: now) ?? false,
-                size: 110
+                size: 110,
+                monochromeGlass: isGlass
             )
 
             VStack(alignment: .leading, spacing: 8) {
@@ -214,9 +220,11 @@ struct MediumWidgetView: View {
 
 /// Large (344x344): Top Hero 电子牌 + Google summary, Bottom tonal Antigravity & 3-provider pool tray.
 struct LargeWidgetView: View {
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: QuotaDeckEntry
 
     var body: some View {
+        let isGlass = renderingMode != .fullColor
         let now = entry.date
         let tightest = entry.telemetry.tightestWindow(at: now)
         let fastest = entry.telemetry.fastestBurnWindow(at: now)
@@ -232,7 +240,8 @@ struct LargeWidgetView: View {
                     fiveHourPercent: sPct,
                     tag: focusKind.shortName,
                     estimated: focusSnap.primaryWindow?.isProjectedReset(at: now) ?? false,
-                    size: 112
+                    size: 112,
+                    monochromeGlass: isGlass
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -290,7 +299,7 @@ struct LargeWidgetView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DeckPalette.surface))
+                    .background(widgetSurface(cornerRadius: 12, isGlass: isGlass))
                 }
             }
 
@@ -355,10 +364,26 @@ struct LargeWidgetView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(DeckPalette.surface))
+            .background(widgetSurface(cornerRadius: 16, isGlass: isGlass))
         }
         .padding(16)
         .containerBackground(DeckPalette.canvas, for: .widget)
+    }
+
+    @ViewBuilder
+    private func widgetSurface(cornerRadius: CGFloat, isGlass: Bool) -> some View {
+        if isGlass {
+            // Low-alpha translucent tray for macOS Tinted/Clear/Monochrome desktop widgets so nested content stays crisp.
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color.primary.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(Color.primary.opacity(0.16), lineWidth: 0.75)
+                )
+        } else {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(DeckPalette.surface)
+        }
     }
 }
 
